@@ -87,7 +87,7 @@ from harness import configure, invoke, vercel_model
 configure(model=vercel_model("openai/gpt-6.1-terra"))
 ```
 
-Requires `AI_GATEWAY_API_KEY`. See `examples/gateway_terra.py`, `examples/complex_gateway.py`, and `examples/nextjs_fullstack_sonnet.py` (Claude Sonnet 5.5 builds a Next.js App Router task board with nested `invoke`s, filesystem tools, and `npm run build`).
+Requires `AI_GATEWAY_API_KEY`. See `examples/gateway_terra.py`, `examples/complex_gateway.py`, and `examples/nextjs_fullstack_sonnet.py` (Claude Sonnet 5.5 builds a Next.js App Router task board with filesystem tools and optional `npm run build`).
 
 ## Trajectories
 

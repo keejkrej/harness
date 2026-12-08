@@ -173,27 +173,23 @@ Product:
 Required relative paths that MUST exist when you finish:
 {chr(10).join('- ' + f for f in REQUIRED_FILES)}
 
-Workflow requirements:
-1. Call reset_project() once at the start (already empty is fine).
-2. Use at least TWO nested invoke(...) subagents:
-   - one focused on backend (types, store, API route)
-   - one focused on frontend (layout, page, components, css)
-   Pass write_file/read_file/list_files/file_exists into those sub-invokes.
-3. Parent agent should create package.json / tsconfig / next config, then
-   coordinate the sub-invokes, then verify with list_files / read_file.
-4. Optionally run `npm install` and `npm run build` via run(...). If build fails,
-   fix files and retry once. If npm is too slow, you may skip install/build but
-   still return files that would build.
-5. Final return MUST be a dict:
-   {{
-     "ok": true,
-     "app": "task-board",
-     "files": [<relative paths you created>],
-     "notes": "<short summary>",
-     "build": {{"attempted": bool, "ok": bool | null, "detail": str}}
-   }}
+How you work is up to you. Nested invoke(...) is available but not required —
+write files one-by-one, batch them, or delegate; whichever fits.
+Call reset_project() once at the start if useful (the directory may already be empty).
+Optionally run `npm install` and `npm run build` via run(...). If build fails,
+fix and retry once. If npm is too slow, you may skip install/build but still
+return files that would build.
 
-Prefer small, correct files over large ones. Use write_file for every file.
+Final return MUST be a dict:
+{{
+  "ok": true,
+  "app": "task-board",
+  "files": [<relative paths you created>],
+  "notes": "<short summary>",
+  "build": {{"attempted": bool, "ok": bool | null, "detail": str}}
+}}
+
+Prefer correct files over large ones. Use write_file for every file.
 """.strip()
 
     with (
