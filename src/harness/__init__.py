@@ -30,4 +30,4 @@ __all__ = [
     "vercel_model",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
