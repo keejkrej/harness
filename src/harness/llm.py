@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -44,16 +46,15 @@ class ScriptedModel:
     _i: int = 0
 
     async def complete(self, messages: list[ChatMessage]) -> Completion:
+        return self.complete_sync(messages)
+
+    def complete_sync(self, messages: list[ChatMessage]) -> Completion:
         _ = messages
         if not self.responses:
             return Completion(content="return None")
         idx = min(self._i, len(self.responses) - 1)
         self._i += 1
-        return Completion(
-            content=self.responses[idx],
-            tokens=20,
-            cost_usd=0.0,
-        )
+        return Completion(content=self.responses[idx], tokens=20, cost_usd=0.0)
 
 
 @dataclass
@@ -77,7 +78,10 @@ class PydanticAIModel:
             function_tools=[],
             allow_text_output=True,
         )
-        response = await m.request(model_messages, params)  # type: ignore[arg-type]
+        try:
+            response = await m.request(model_messages, None, params)  # type: ignore[arg-type]
+        except TypeError:
+            response = await m.request(model_messages, params)  # type: ignore[arg-type]
         if not isinstance(response, ModelResponse):
             response = getattr(response, "model_response", response)
         text = _response_text(response)
@@ -86,9 +90,10 @@ class PydanticAIModel:
 
 
 def resolve_completer(model: str | Model | Completer) -> Completer:
-    if isinstance(model, Completer) and not isinstance(model, (str, Model)):
-        return model
-    if isinstance(model, ScriptedModel):
+    # Prefer objects that expose complete_sync (ScriptedModel, GatewayModel, …)
+    if callable(getattr(model, "complete_sync", None)):
+        return model  # type: ignore[return-value]
+    if isinstance(model, Completer) and not isinstance(model, Model):
         return model
     return PydanticAIModel(model=model)  # type: ignore[arg-type]
 
@@ -122,13 +127,28 @@ def _usage_tokens(response: ModelResponse) -> tuple[int, float]:
         return 0, 0.0
     total = int(getattr(usage, "total_tokens", 0) or 0)
     if total == 0:
-        total = int(getattr(usage, "request_tokens", 0) or 0) + int(
-            getattr(usage, "response_tokens", 0) or 0
+        req = int(
+            getattr(usage, "request_tokens", 0)
+            or getattr(usage, "input_tokens", 0)
+            or 0
         )
+        resp = int(
+            getattr(usage, "response_tokens", 0)
+            or getattr(usage, "output_tokens", 0)
+            or 0
+        )
+        total = req + resp
     details = getattr(usage, "details", None) or {}
     cost = 0.0
     if isinstance(details, dict):
-        cost = float(details.get("cost_usd", 0.0) or 0.0)
+        cost = float(
+            details.get("cost_usd")
+            or details.get("cost")
+            or details.get("total_cost")
+            or 0.0
+        )
+    if cost == 0.0:
+        cost = float(getattr(usage, "cost", 0.0) or 0.0)
     return total, cost
 
 
@@ -137,3 +157,24 @@ async def complete_async(
     messages: list[ChatMessage],
 ) -> Completion:
     return await resolve_completer(model).complete(messages)
+
+
+def complete_sync(
+    model: str | Model | Completer,
+    messages: list[ChatMessage],
+) -> Completion:
+    completer = resolve_completer(model)
+    sync = getattr(completer, "complete_sync", None)
+    if callable(sync):
+        return sync(messages)
+
+    def runner() -> Completion:
+        return asyncio.run(completer.complete(messages))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return runner()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(runner).result()

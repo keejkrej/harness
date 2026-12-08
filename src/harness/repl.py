@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import io
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -17,6 +19,15 @@ class HistoryEntry:
     stdout: str = ""
     value: Any = None
     error: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "code": self.code,
+            "stdout": self.stdout,
+            "value": self.value,
+            "error": self.error,
+        }
 
 
 @dataclass
@@ -35,6 +46,7 @@ class PythonREPL:
     inputs: dict[str, Any]
     invoke_fn: InvokeFn | None = None
     recursion_enabled: bool = True
+    exec_timeout: float | None = None
     history: list[HistoryEntry] = field(default_factory=list)
     globals: dict[str, Any] = field(default_factory=dict)
     _step: int = 0
@@ -58,7 +70,12 @@ class PythonREPL:
         result = ExecResult()
         try:
             with redirect_stdout(stdout_buf), redirect_stderr(stdout_buf):
-                value, returned = _exec_with_return(code, self.globals)
+                if self.exec_timeout and self.exec_timeout > 0:
+                    value, returned = _exec_with_timeout(
+                        code, self.globals, self.exec_timeout
+                    )
+                else:
+                    value, returned = _exec_with_return(code, self.globals)
             result.stdout = stdout_buf.getvalue()
             result.value = value
             result.returned = returned
@@ -85,6 +102,18 @@ class PythonREPL:
         self.globals["__history__"] = self.history
         self.globals["history"] = self.history
         return result
+
+
+def _exec_with_timeout(
+    code: str, namespace: dict[str, Any], timeout: float
+) -> tuple[Any, bool]:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_exec_with_return, code, namespace)
+        try:
+            return fut.result(timeout=timeout)
+        except FuturesTimeout as exc:
+            fut.cancel()
+            raise TimeoutError(f"REPL exec exceeded {timeout}s") from exc
 
 
 def _exec_with_return(code: str, namespace: dict[str, Any]) -> tuple[Any, bool]:

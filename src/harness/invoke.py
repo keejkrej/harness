@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, Literal, overload
 
 from harness.config import ConfigOverride, get_config, scoped_hooks
 from harness.hooks.base import (
@@ -21,8 +20,10 @@ from harness.hooks.base import (
     Hook,
     chain,
 )
-from harness.llm import ChatMessage, complete_async
+from harness.hooks.builtin import TrajectoryRecorder
+from harness.llm import ChatMessage, complete_sync
 from harness.repl import PythonREPL
+from harness.result import InvokeResult
 from harness.scope import current_scope
 
 _DEPTH: ContextVar[int] = ContextVar("harness_invoke_depth", default=0)
@@ -44,20 +45,19 @@ def _split_args(
 
 
 def _merge_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
-    scoped = current_scope()
-    conflict = set(scoped) & set(inputs)
-    if conflict:
-        raise ValueError(
-            f"invoke kwargs conflict with scoped names: {sorted(conflict)}. "
-            "Nest a new scope(...) instead of re-passing the kwarg."
-        )
-    merged = dict(scoped)
+    # Explicit invoke kwargs shadow scoped names for this call only (practical for
+    # LLM-authored code). Scoped values still apply to names not re-passed.
+    merged = dict(current_scope())
     merged.update(inputs)
     return merged
 
 
-async def ainvoke(*positional: Any, **inputs: Any) -> Any:
-    """Async invoke agent loop (paper §2.2)."""
+def _invoke_impl(
+    *positional: Any,
+    return_result: bool = False,
+    **inputs: Any,
+) -> Any:
+    """Synchronous agent loop — safe to call recursively from the REPL."""
     local_hooks, override = _split_args(positional)
     config = get_config()
     if override is not None:
@@ -65,6 +65,11 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
 
     depth = _DEPTH.get()
     hooks: list[Hook] = list(scoped_hooks()) + list(local_hooks)
+
+    recorder = next((h for h in hooks if isinstance(h, TrajectoryRecorder)), None)
+    if return_result and recorder is None:
+        recorder = TrajectoryRecorder()
+        hooks.append(recorder)
 
     effect = chain(hooks, Event(kind=KIND_BEFORE_INVOKE, depth=depth))
     if effect.abort:
@@ -78,7 +83,7 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
             raise RuntimeError("recursive invoke is disabled")
         token = _DEPTH.set(depth + 1)
         try:
-            return invoke(*h, **kw)
+            return _invoke_impl(*h, **kw)
         finally:
             _DEPTH.reset(token)
 
@@ -86,6 +91,7 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
         inputs=merged,
         invoke_fn=sub_invoke,
         recursion_enabled=recursion_enabled,
+        exec_timeout=config.exec_timeout,
     )
     protocol = config.protocol
     messages: list[ChatMessage] = [
@@ -115,7 +121,7 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
                     ChatMessage(role="user", content=effect.inject_user_message)
                 )
 
-            completion = await complete_async(config.model, messages)
+            completion = complete_sync(config.model, messages)
             effect = chain(
                 hooks,
                 Event(
@@ -155,6 +161,7 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
                     code=code,
                     value=result.value,
                     error=result.error,
+                    metadata={"stdout": result.stdout},
                 ),
             )
             if effect.abort:
@@ -185,6 +192,11 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
                     hooks,
                     Event(kind=KIND_AFTER_INVOKE, depth=depth, value=result.value),
                 )
+                if return_result:
+                    assert recorder is not None
+                    return InvokeResult(
+                        value=result.value, trajectory=recorder.trajectory
+                    )
                 return result.value
 
             observation = protocol.observation(
@@ -200,13 +212,33 @@ async def ainvoke(*positional: Any, **inputs: Any) -> Any:
         raise
 
 
-def invoke(*positional: Any, **inputs: Any) -> Any:
-    """Synchronous invoke. Safe to call from REPL sub-invokes."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(ainvoke(*positional, **inputs))
+@overload
+def invoke(
+    *positional: Any,
+    return_result: Literal[False] = False,
+    **inputs: Any,
+) -> Any: ...
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(lambda: asyncio.run(ainvoke(*positional, **inputs)))
-        return fut.result()
+
+@overload
+def invoke(
+    *positional: Any,
+    return_result: Literal[True],
+    **inputs: Any,
+) -> InvokeResult: ...
+
+
+def invoke(*positional: Any, return_result: bool = False, **inputs: Any) -> Any:
+    """Synchronous invoke. Safe to call from REPL sub-invokes."""
+    return _invoke_impl(*positional, return_result=return_result, **inputs)
+
+
+async def ainvoke(
+    *positional: Any,
+    return_result: bool = False,
+    **inputs: Any,
+) -> Any:
+    """Async wrapper around the sync agent loop (runs in a worker thread)."""
+    return await asyncio.to_thread(
+        _invoke_impl, *positional, return_result=return_result, **inputs
+    )

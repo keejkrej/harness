@@ -10,17 +10,24 @@ Implements the core ideas from *Harness as a Language*
 from __future__ import annotations
 
 from harness.config import Config, ConfigOverride, configure, get_config
+from harness.gateway import vercel_model
 from harness.invoke import ainvoke, invoke
+from harness.llm import ScriptedModel
+from harness.result import InvokeResult, Trajectory
 from harness.scope import scope
 
 __all__ = [
     "Config",
     "ConfigOverride",
+    "InvokeResult",
+    "ScriptedModel",
+    "Trajectory",
     "ainvoke",
     "configure",
     "get_config",
     "invoke",
     "scope",
+    "vercel_model",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

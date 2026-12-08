@@ -10,3 +10,5 @@ build/
 .env
 .DS_Store
 *.log
+examples/_*.jsonl
+examples/__pycache__/

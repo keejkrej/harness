@@ -21,7 +21,6 @@ class BaseProtocol(TypingProtocol):
     def observation(self, *, stdout: str, value: Any, error: BaseException | None) -> str: ...
 
 
-# Back-compat alias used by config
 Protocol = BaseProtocol
 
 
@@ -39,18 +38,21 @@ class CodeOnlyProtocol:
             "Builtins:",
             "- return <value>  — finish this invoke and yield the value",
             "- print(...)     — write to the observation stream",
-            "- __history__    — list of prior {step, code, stdout, value, error} entries",
+            "- __history__    — list of prior step records (also aliased as history)",
         ]
         if recursion_enabled:
-            lines.append(
-                "- invoke(**kwargs) — spawn a recursive sub-agent with named inputs"
-            )
+            lines += [
+                "- invoke(**kwargs) — spawn a recursive sub-agent with named inputs",
+                "  Prefer sub-invokes for focused subproblems; pass only what they need.",
+                "  You may pass prev_history=__history__ when delegating long-running work.",
+            ]
         lines += [
             "",
             "Rules:",
             "1. Bound inputs are ordinary Python variables; treat prompts, tools, and data alike.",
-            "2. Prefer small steps: compute, inspect with print, then return when done.",
+            "2. Prefer small steps: call tools, inspect with print, then return when done.",
             "3. Output ONLY Python code (optional ```python fence).",
+            "4. Do not invent tool results — call the provided callables.",
         ]
         return "\n".join(lines)
 

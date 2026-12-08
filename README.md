@@ -52,17 +52,20 @@ Scoped names propagate to nested sub-invokes.
 ### Hooks
 
 ```python
-from harness.hooks import BudgetPool, IterationLimit, PrintLogger, ReturnType
+from harness.hooks import BudgetPool, IterationLimit, PrintLogger, ReturnType, ValidateReturn
 
 with BudgetPool(max_cost_usd=1.0), PrintLogger():
     invoke(
-        ReturnType(float),
+        ReturnType(dict),
+        ValidateReturn(lambda d: "total" in d),
         IterationLimit(max_steps=25),
         question="What is ...?",
     )
 ```
 
-Built-ins: `PrintLogger`, `BudgetPool`, `IterationLimit`, `RecursionLimit`, `ReturnType`, `ContextWindowWarning`.
+Built-ins: `PrintLogger`, `FileLogger`, `BudgetPool`, `TokenBudget`, `IterationLimit`, `RecursionLimit`, `ReturnType`, `ValidateReturn`, `ValidateREPLCode`, `TrajectoryRecorder`, `ContextWindowWarning`.
+
+Scoped hooks (used as `with Hook():`) apply to nested sub-invokes; positional hooks are local to one call.
 
 ## How it maps to the paper
 
@@ -75,6 +78,25 @@ Built-ins: `PrintLogger`, `BudgetPool`, `IterationLimit`, `RecursionLimit`, `Ret
 | `scope` dynamic scoping | `harness.scope` (contextvars) |
 | Hooks | `harness.hooks` |
 | Model backend | Pydantic AI `infer_model` / `Model` |
+
+## Vercel AI Gateway
+
+```python
+from harness import configure, invoke, vercel_model
+
+configure(model=vercel_model("openai/gpt-6.1-terra"))
+```
+
+Requires `AI_GATEWAY_API_KEY`. See `examples/gateway_terra.py` and `examples/complex_gateway.py`.
+
+## Trajectories
+
+```python
+result = invoke(..., return_result=True)
+result.value
+result.trajectory.steps
+result.trajectory.total_tokens
+```
 
 ## Testing without an API key
 
@@ -97,7 +119,9 @@ src/harness/
   invoke.py      # agent loop
   repl.py        # Python REPL + __history__
   llm.py         # Pydantic AI bridge + ScriptedModel
+  gateway.py     # Vercel AI Gateway helper
   protocol.py    # CodeOnly prompts / code extraction
+  result.py      # InvokeResult / Trajectory
   hooks/         # observability & constraints
   scope.py       # dynamic scoping
   config.py      # configure / ConfigOverride

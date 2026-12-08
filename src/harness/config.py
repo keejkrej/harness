@@ -29,6 +29,8 @@ class Config:
     protocol: BaseProtocol = None  # type: ignore[assignment]
     max_steps: int = 30
     recursion_enabled: bool = True
+    # None = run REPL cells in-process (required for nested invoke on Windows).
+    exec_timeout: float | None = None
 
     def __post_init__(self) -> None:
         if self.protocol is None:
@@ -45,11 +47,13 @@ class ConfigOverride:
         protocol: BaseProtocol | None = None,
         max_steps: int | None = None,
         recursion_enabled: bool | None = None,
+        exec_timeout: float | None = None,
     ) -> None:
         self.model = model
         self.protocol = protocol
         self.max_steps = max_steps
         self.recursion_enabled = recursion_enabled
+        self.exec_timeout = exec_timeout
         self._token = None
 
     def apply(self, config: Config) -> Config:
@@ -62,6 +66,8 @@ class ConfigOverride:
             kwargs["max_steps"] = self.max_steps
         if self.recursion_enabled is not None:
             kwargs["recursion_enabled"] = self.recursion_enabled
+        if self.exec_timeout is not None:
+            kwargs["exec_timeout"] = self.exec_timeout
         return replace(config, **kwargs) if kwargs else config
 
     def __enter__(self) -> ConfigOverride:
@@ -81,6 +87,7 @@ def configure(
     protocol: BaseProtocol | None = None,
     max_steps: int | None = None,
     recursion_enabled: bool | None = None,
+    exec_timeout: float | None = None,
 ) -> None:
     """Set process-wide defaults. ``model`` is required the first time."""
     global _GLOBAL
@@ -94,6 +101,7 @@ def configure(
         protocol=protocol,
         max_steps=max_steps,
         recursion_enabled=recursion_enabled,
+        exec_timeout=exec_timeout,
     )
     _GLOBAL = override.apply(base)
     _CONFIG.set(_GLOBAL)
@@ -134,7 +142,12 @@ def install_hook_context_managers() -> None:
         b.IterationLimit,
         b.RecursionLimit,
         b.PrintLogger,
+        b.FileLogger,
         b.ReturnType,
+        b.ValidateReturn,
+        b.ValidateREPLCode,
+        b.TokenBudget,
+        b.TrajectoryRecorder,
         b.ContextWindowWarning,
     ):
         if getattr(cls, "_harness_cm", False):

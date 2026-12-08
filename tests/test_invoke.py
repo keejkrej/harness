@@ -68,6 +68,19 @@ def test_scope_propagates():
     assert calls == [{"q": "papers"}]
 
 
+def test_explicit_kwargs_shadow_scope():
+    configure(model=ScriptedModel(responses=["return tool('x')"]))
+
+    def a(q: str) -> str:
+        return f"a:{q}"
+
+    def b(q: str) -> str:
+        return f"b:{q}"
+
+    with scope(tool=a):
+        assert invoke(task="shadow", tool=b) == "b:x"
+
+
 def test_history_variable():
     configure(
         model=ScriptedModel(
@@ -84,4 +97,4 @@ def test_history_variable():
 
 
 def test_version_export():
-    assert harness.__version__ == "0.1.0"
+    assert harness.__version__ == "0.2.0"
