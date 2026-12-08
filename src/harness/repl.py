@@ -1,0 +1,133 @@
+"""Python REPL session with live ``__history__`` and recursive ``invoke``."""
+
+from __future__ import annotations
+
+import ast
+import io
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+@dataclass
+class HistoryEntry:
+    step: int
+    code: str
+    stdout: str = ""
+    value: Any = None
+    error: str | None = None
+
+
+@dataclass
+class ExecResult:
+    stdout: str = ""
+    value: Any = None
+    returned: bool = False
+    error: BaseException | None = None
+
+
+InvokeFn = Callable[..., Any]
+
+
+@dataclass
+class PythonREPL:
+    inputs: dict[str, Any]
+    invoke_fn: InvokeFn | None = None
+    recursion_enabled: bool = True
+    history: list[HistoryEntry] = field(default_factory=list)
+    globals: dict[str, Any] = field(default_factory=dict)
+    _step: int = 0
+
+    def __post_init__(self) -> None:
+        self.globals.setdefault("__builtins__", __builtins__)
+        self.globals["__history__"] = self.history
+        self.globals["history"] = self.history
+        for name, value in self.inputs.items():
+            self.globals[name] = value
+        if self.recursion_enabled and self.invoke_fn is not None:
+            self.globals["invoke"] = self._bound_invoke
+
+    def _bound_invoke(self, *hooks: Any, **inputs: Any) -> Any:
+        assert self.invoke_fn is not None
+        return self.invoke_fn(*hooks, **inputs)
+
+    def exec(self, code: str) -> ExecResult:
+        self._step += 1
+        stdout_buf = io.StringIO()
+        result = ExecResult()
+        try:
+            with redirect_stdout(stdout_buf), redirect_stderr(stdout_buf):
+                value, returned = _exec_with_return(code, self.globals)
+            result.stdout = stdout_buf.getvalue()
+            result.value = value
+            result.returned = returned
+        except BaseException as exc:  # noqa: BLE001 — surface to the agent
+            result.stdout = stdout_buf.getvalue()
+            result.error = exc
+            tb = traceback.format_exc()
+            if tb not in result.stdout:
+                result.stdout += tb
+
+        self.history.append(
+            HistoryEntry(
+                step=self._step,
+                code=code,
+                stdout=result.stdout,
+                value=result.value,
+                error=(
+                    None
+                    if result.error is None
+                    else f"{type(result.error).__name__}: {result.error}"
+                ),
+            )
+        )
+        self.globals["__history__"] = self.history
+        self.globals["history"] = self.history
+        return result
+
+
+def _exec_with_return(code: str, namespace: dict[str, Any]) -> tuple[Any, bool]:
+    tree = ast.parse(code, mode="exec")
+    if not tree.body:
+        return None, False
+
+    module_returns = [n for n in tree.body if isinstance(n, ast.Return)]
+    if module_returns:
+        body = list(tree.body)
+        fn = ast.FunctionDef(
+            name="__harness_cell__",
+            args=ast.arguments(
+                posonlyargs=[],
+                args=[],
+                kwonlyargs=[],
+                kw_defaults=[],
+                defaults=[],
+            ),
+            body=body,
+            decorator_list=[],
+        )
+        mod = ast.Module(body=[fn], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        ns: dict[str, Any] = {}
+        exec(compile(mod, "<harness>", "exec"), namespace, ns)  # noqa: S102
+        return ns["__harness_cell__"](), True
+
+    # Trailing expression → show value, but do not finish the invoke.
+    if isinstance(tree.body[-1], ast.Expr):
+        *prefix, last = tree.body
+        if prefix:
+            exec(  # noqa: S102
+                compile(ast.Module(body=prefix, type_ignores=[]), "<harness>", "exec"),
+                namespace,
+                namespace,
+            )
+        value = eval(  # noqa: S307
+            compile(ast.Expression(last.value), "<harness>", "eval"),
+            namespace,
+            namespace,
+        )
+        return value, False
+
+    exec(compile(tree, "<harness>", "exec"), namespace, namespace)  # noqa: S102
+    return None, False

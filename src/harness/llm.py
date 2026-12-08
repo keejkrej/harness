@@ -1,0 +1,139 @@
+"""Model bridge: Pydantic AI models + a scripted stub for tests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import Model, ModelRequestParameters, infer_model
+
+
+@dataclass
+class ChatMessage:
+    role: str
+    content: str
+
+
+@dataclass
+class Completion:
+    content: str
+    tokens: int = 0
+    cost_usd: float = 0.0
+    raw: Any = None
+
+
+@runtime_checkable
+class Completer(Protocol):
+    async def complete(self, messages: list[ChatMessage]) -> Completion: ...
+
+
+@dataclass
+class ScriptedModel:
+    """Deterministic stub that returns canned assistant replies in order."""
+
+    responses: list[str]
+    name: str = "scripted"
+    _i: int = 0
+
+    async def complete(self, messages: list[ChatMessage]) -> Completion:
+        _ = messages
+        if not self.responses:
+            return Completion(content="return None")
+        idx = min(self._i, len(self.responses) - 1)
+        self._i += 1
+        return Completion(
+            content=self.responses[idx],
+            tokens=20,
+            cost_usd=0.0,
+        )
+
+
+@dataclass
+class PydanticAIModel:
+    """Wrap a Pydantic AI ``Model`` (or model name string) as a Completer."""
+
+    model: str | Model
+    _resolved: Model | None = field(default=None, init=False, repr=False)
+
+    def resolve(self) -> Model:
+        if self._resolved is None:
+            self._resolved = (
+                infer_model(self.model) if isinstance(self.model, str) else self.model
+            )
+        return self._resolved
+
+    async def complete(self, messages: list[ChatMessage]) -> Completion:
+        m = self.resolve()
+        model_messages = _to_model_messages(messages)
+        params = ModelRequestParameters(
+            function_tools=[],
+            allow_text_output=True,
+        )
+        response = await m.request(model_messages, params)  # type: ignore[arg-type]
+        if not isinstance(response, ModelResponse):
+            response = getattr(response, "model_response", response)
+        text = _response_text(response)
+        tokens, cost = _usage_tokens(response)
+        return Completion(content=text, tokens=tokens, cost_usd=cost, raw=response)
+
+
+def resolve_completer(model: str | Model | Completer) -> Completer:
+    if isinstance(model, Completer) and not isinstance(model, (str, Model)):
+        return model
+    if isinstance(model, ScriptedModel):
+        return model
+    return PydanticAIModel(model=model)  # type: ignore[arg-type]
+
+
+def _to_model_messages(messages: list[ChatMessage]) -> list[ModelMessage]:
+    out: list[ModelMessage] = []
+    for msg in messages:
+        if msg.role == "system":
+            out.append(ModelRequest(parts=[SystemPromptPart(content=msg.content)]))
+        elif msg.role == "user":
+            out.append(ModelRequest(parts=[UserPromptPart(content=msg.content)]))
+        elif msg.role == "assistant":
+            out.append(ModelResponse(parts=[TextPart(content=msg.content)]))
+        else:
+            raise ValueError(f"unknown role: {msg.role}")
+    return out
+
+
+def _response_text(response: ModelResponse) -> str:
+    chunks: list[str] = []
+    for part in response.parts:
+        text = getattr(part, "content", None)
+        if isinstance(text, str):
+            chunks.append(text)
+    return "".join(chunks)
+
+
+def _usage_tokens(response: ModelResponse) -> tuple[int, float]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return 0, 0.0
+    total = int(getattr(usage, "total_tokens", 0) or 0)
+    if total == 0:
+        total = int(getattr(usage, "request_tokens", 0) or 0) + int(
+            getattr(usage, "response_tokens", 0) or 0
+        )
+    details = getattr(usage, "details", None) or {}
+    cost = 0.0
+    if isinstance(details, dict):
+        cost = float(details.get("cost_usd", 0.0) or 0.0)
+    return total, cost
+
+
+async def complete_async(
+    model: str | Model | Completer,
+    messages: list[ChatMessage],
+) -> Completion:
+    return await resolve_completer(model).complete(messages)

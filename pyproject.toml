@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harness"
+version = "0.1.0"
+description = "JAZ-style invoke agent loop on Pydantic AI — harness as a language"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [{ name = "keejkrej" }]
+keywords = ["agents", "llm", "pydantic-ai", "invoke", "jaz", "harness"]
+dependencies = [
+  "pydantic-ai>=2.79.0",
+  "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/keejkrej/harness"
+Paper = "https://arxiv.org/abs/2609.26891"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harness"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
