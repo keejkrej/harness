@@ -11,4 +11,6 @@ build/
 .DS_Store
 *.log
 examples/_*.jsonl
+examples/_nextjs_fullstack/
+examples/_nextjs_fullstack_run.log
 examples/__pycache__/
