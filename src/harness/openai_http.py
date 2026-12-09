@@ -12,6 +12,7 @@ import httpx
 from harness.llm import ChatMessage, Completion
 
 _CLIENT: httpx.Client | None = None
+MAX_RAW_EVENTS = 400
 
 
 def _client(timeout: float) -> httpx.Client:
@@ -66,7 +67,14 @@ def chat_complete(
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"no choices in response: {json.dumps(data)[:500]}")
-    content = choices[0].get("message", {}).get("content") or ""
+    message = choices[0].get("message", {}) or {}
+    content = message.get("content") or ""
+    if not str(content).strip():
+        # Reasoning-only replies (DeepSeek-style): fall back to the reasoning
+        # text instead of handing an empty response to the agent loop.
+        reason = message.get("reasoning_content") or message.get("reasoning")
+        if isinstance(reason, str) and reason.strip():
+            content = reason
     usage = data.get("usage") or {}
     prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
@@ -99,6 +107,9 @@ def _completion_from_json(
         emit(reasoning)
     if isinstance(content, str) and content:
         emit(content)
+    elif isinstance(reasoning, str) and reasoning.strip():
+        # Reasoning-only body: use it as the content so the loop has something.
+        content = reasoning
     total, cost = _usage_numbers(data.get("usage"))
     return Completion(
         content=content if isinstance(content, str) else "",
@@ -149,7 +160,9 @@ def chat_stream(
     last_exc: BaseException | None = None
     for attempt in range(retries):
         parts: list[str] = []
+        reasoning_parts: list[str] = []
         usage: dict[str, Any] = {}
+        events: list[dict[str, Any]] = []
         try:
             with _client(timeout).stream(
                 "POST", url, headers=headers, json=payload
@@ -179,6 +192,7 @@ def chat_stream(
                         event = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    events.append(event)
                     if isinstance(event.get("usage"), dict):
                         usage = event["usage"]
                     choices = event.get("choices") or []
@@ -189,6 +203,7 @@ def chat_stream(
                         "reasoning"
                     )
                     if isinstance(reasoning, str) and reasoning:
+                        reasoning_parts.append(reasoning)
                         emit(reasoning)
                     piece = delta.get("content")
                     if isinstance(piece, str) and piece:
@@ -208,11 +223,23 @@ def chat_stream(
             time.sleep(0.5 * (2**attempt))
             continue
         total, cost = _usage_numbers(usage)
+        reasoning_text = "".join(reasoning_parts)
+        content = "".join(parts)
+        if not content.strip() and reasoning_text.strip():
+            # Reasoning-only stream (no visible content delta): use it as the
+            # completion so the agent loop does not see an empty response.
+            content = reasoning_text
         return Completion(
-            content="".join(parts),
+            content=content,
             tokens=total,
             cost_usd=cost,
-            raw={"usage": usage, "streamed": True},
+            raw={
+                "usage": usage,
+                "streamed": True,
+                "reasoning": reasoning_text,
+                # Recent SSE events (the trace writer caps the record size).
+                "events": events[-MAX_RAW_EVENTS:],
+            },
         )
 
     assert last_exc is not None

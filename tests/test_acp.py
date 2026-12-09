@@ -56,6 +56,9 @@ class AcpClient:
             env["HARNESS_SESSION_DIR"] = tempfile.mkdtemp(
                 prefix="harness-sessions-"
             )
+        if "HARNESS_LOG_DIR" not in (extra_env or {}):
+            # Same for JSONL traces.
+            env["HARNESS_LOG_DIR"] = tempfile.mkdtemp(prefix="harness-logs-")
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
             f"{SRC_DIR}{os.pathsep}{existing}" if existing else str(SRC_DIR)
@@ -1061,7 +1064,12 @@ async def test_cancelled_new_session_closes_mcp_manager(monkeypatch, tmp_path):
 
     monkeypatch.setattr(agent_module, "McpManager", SlowManager)
     agent = agent_module.AcpAgent(
-        env={"HARNESS_MODEL": "scripted", "HARNESS_SCRIPT": json.dumps(["return 1"])}
+        env={
+            "HARNESS_MODEL": "scripted",
+            "HARNESS_SCRIPT": json.dumps(["return 1"]),
+            "HARNESS_LOG_DIR": str(tmp_path / "logs"),
+            "HARNESS_SESSION_DIR": str(tmp_path / "sessions"),
+        }
     )
     entry = {"name": "echo", "command": sys.executable, "args": [], "env": []}
 
@@ -1429,6 +1437,182 @@ def test_resume_rejects_cwd_mismatch(make_client, tmp_path):
         },
     )
     assert error["code"] == -32602, error
+
+
+def test_trace_file_records_full_prompt(make_client, tmp_path):
+    log_dir = tmp_path / "logs"
+    fake_key = "sk-test-secret-key-0123456789"
+    client = make_client(
+        script=["print('hi')\nreturn 5"],
+        extra_env={
+            "HARNESS_LOG_DIR": str(log_dir),
+            "AI_GATEWAY_API_KEY": fake_key,
+        },
+    )
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "trace"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+
+    files = list(log_dir.glob("acp-*.jsonl"))
+    assert len(files) == 1, files
+    text = files[0].read_text(encoding="utf-8")
+    assert fake_key not in text
+    records = [json.loads(line) for line in text.splitlines()]
+    events = [record["event"] for record in records]
+    for name in (
+        "session_new",
+        "prompt",
+        "llm_request",
+        "llm_response",
+        "exec",
+        "final",
+    ):
+        assert name in events, events
+
+    request = next(record for record in records if record["event"] == "llm_request")
+    roles = [message["role"] for message in request["messages"]]
+    assert roles[:2] == ["system", "user"]
+    assert "Python REPL harness" in request["messages"][0]["content"]
+    assert "trace" in request["messages"][1]["content"]
+    response = next(record for record in records if record["event"] == "llm_response")
+    assert "return 5" in response["content"]
+    final = next(record for record in records if record["event"] == "final")
+    assert final["stop_reason"] == "end_turn"
+    assert final["trajectory"]["steps"]
+
+
+def test_write_file_raw_input_is_bounded(make_client, tmp_path):
+    body = "x" * 10_000
+    client = make_client(script=[f"return write_file('big.txt', {body!r})"])
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "write"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+    # Tool behavior is unchanged: the whole file is written.
+    assert (tmp_path / "big.txt").read_text(encoding="utf-8") == body
+
+    call = client.updates("tool_call")[0]
+    raw = call["rawInput"]
+    assert "content" not in raw
+    assert raw["bytes"] == 10_000
+    assert len(raw["preview"]) <= 500
+    assert len(json.dumps(raw)) < 1_500
+
+
+def test_run_command_acp_payload_is_capped_but_trace_is_full(make_client, tmp_path):
+    log_dir = tmp_path / "logs"
+    inner = "print('y' * 50000)"
+    command = f'"{sys.executable}" -c "{inner}"'
+    client = make_client(
+        script=[f"return run_command({command!r})"],
+        extra_env={"HARNESS_LOG_DIR": str(log_dir)},
+    )
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "big"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+
+    update = client.updates("tool_call_update")[-1]
+    assert len(update["rawOutput"]["stdout"]) <= 2_100
+    assert len(update["content"][0]["content"]["text"]) <= 4_100
+
+    # The local trace keeps the full output for inspection.
+    files = list(log_dir.glob("acp-*.jsonl"))
+    assert files
+    records = [
+        json.loads(line)
+        for line in files[0].read_text(encoding="utf-8").splitlines()
+    ]
+    tool = next(record for record in records if record["event"] == "tool")
+    assert len(tool["result"]["stdout"].rstrip()) == 50_000
+
+
+def test_streamed_thoughts_are_bounded(make_client, tmp_path):
+    from harness.acp.hooks import MAX_STREAM_CHARS
+
+    big = "x = 1\n" * 3_400  # ~20k chars -> 4 scripted chunks of ~5k
+    client = make_client(
+        script=[big + "return 1"], extra_env={"HARNESS_STREAM": "1"}
+    )
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "big"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+
+    streamed = [
+        update
+        for update in client.updates("agent_thought_chunk")
+        if update["messageId"] == "step-1-0"
+    ]
+    total = sum(len(update["content"]["text"]) for update in streamed)
+    assert total <= MAX_STREAM_CHARS + 100, total
+    assert len(streamed) <= 2, [len(u["content"]["text"]) for u in streamed]
+
+
+def test_run_command_ls_works(make_client, tmp_path):
+    from harness.acp.tools import find_shell
+
+    if find_shell().label == "cmd":  # pragma: no cover - cmd has no ls
+        pytest.skip("no POSIX-capable shell available")
+
+    (tmp_path / "hello.txt").write_text("x", encoding="utf-8")
+    client = make_client(script=["return run_command('ls -la')"])
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "ls"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+    payload = json.loads(client.update_texts()[-1])
+    assert payload["exit_code"] == 0, payload
+    assert "hello.txt" in payload["stdout"]
+    assert "not recognized" not in payload["stderr"].lower()
+
+
+def test_shell_selection_and_override():
+    import os as _os
+
+    from harness.acp.tools import find_shell
+
+    default = find_shell({})
+    assert default.argv[-1] in {"-c", "-Command", "/c"}, default
+
+    bash = find_shell({"HARNESS_SHELL": "bash"})
+    assert bash.argv[-1] == "-c"
+    assert "bash" in bash.argv[0].lower()
+
+    if _os.name == "nt":
+        cmd = find_shell({"HARNESS_SHELL": "cmd"})
+        assert cmd.label == "cmd"
+        assert list(cmd.argv[1:]) == ["/d", "/s", "/c"]
+
+
+def test_run_command_shell_override_cmd(make_client, tmp_path):
+    if os.name != "nt":  # pragma: no cover - cmd.exe is Windows-only
+        pytest.skip("cmd.exe override is Windows-only")
+    client = make_client(
+        script=["return run_command('echo hi')"],
+        extra_env={"HARNESS_SHELL": "cmd"},
+    )
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {"sessionId": session["sessionId"], "prompt": [{"type": "text", "text": "echo"}]},
+    )
+    assert result["stopReason"] == "end_turn"
+    payload = json.loads(client.update_texts()[-1])
+    assert payload["exit_code"] == 0, payload
+    assert "hi" in payload["stdout"]
 
 
 def test_cell_print_goes_to_update_not_stdout(make_client, tmp_path):

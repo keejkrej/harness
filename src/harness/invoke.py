@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from contextvars import ContextVar
 from typing import Any, Callable, Literal, overload
 
@@ -28,6 +30,22 @@ from harness.result import InvokeResult
 from harness.scope import current_scope
 
 _DEPTH: ContextVar[int] = ContextVar("harness_invoke_depth", default=0)
+
+log = logging.getLogger("harness.invoke")
+
+
+def _model_name(model: Any) -> str:
+    """Human/model-facing name for tracing (string specs pass through)."""
+    if isinstance(model, str):
+        return model
+    for attribute in ("model_id", "name", "model_name"):
+        value = getattr(model, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    inner = getattr(model, "model", None)
+    if isinstance(inner, str) and inner:
+        return inner
+    return type(model).__name__
 
 
 def _split_args(
@@ -135,7 +153,14 @@ def _invoke_impl(
                     kind=KIND_BEFORE_LLM,
                     depth=depth,
                     step=step,
-                    metadata={"transcript_chars": transcript_chars},
+                    metadata={
+                        "transcript_chars": transcript_chars,
+                        # For traces: the exact transcript sent this step.
+                        "messages": [
+                            {"role": m.role, "content": m.content} for m in messages
+                        ],
+                        "model": _model_name(config.model),
+                    },
                 ),
             )
             if effect.abort:
@@ -149,7 +174,23 @@ def _invoke_impl(
             if wants_chunks:
                 on_chunk = _chunk_callback(hooks, depth, step)
 
+            started = time.monotonic()
             completion = complete_sync(config.model, messages, on_chunk=on_chunk)
+            empty_retries = 0
+            if not (completion.content or "").strip():
+                # Some providers return reasoning-only payloads. Retry once in
+                # the same step before giving up (no extra step accounting).
+                empty_retries = 1
+                log.warning(
+                    "empty model response (step=%s depth=%s); retrying once",
+                    step,
+                    depth,
+                )
+                started = time.monotonic()
+                completion = complete_sync(
+                    config.model, messages, on_chunk=on_chunk
+                )
+            duration_ms = int((time.monotonic() - started) * 1000)
             effect = chain(
                 hooks,
                 Event(
@@ -159,10 +200,21 @@ def _invoke_impl(
                     tokens=completion.tokens,
                     cost_usd=completion.cost_usd,
                     message=completion.content,
+                    metadata={
+                        "raw": completion.raw,
+                        "duration_ms": duration_ms,
+                        "empty_retries": empty_retries,
+                    },
                 ),
             )
             if effect.abort:
                 raise effect.error or RuntimeError("invoke aborted by hook")
+
+            if not (completion.content or "").strip():
+                raise ValueError(
+                    "empty model response: the provider returned no content "
+                    f"(step {step}, depth {depth})"
+                )
 
             code = protocol.extract_code(completion.content)
             if effect.rewrite_code:
@@ -179,7 +231,9 @@ def _invoke_impl(
             if effect.rewrite_code:
                 code = effect.rewrite_code
 
+            exec_started = time.monotonic()
             result = repl.exec(code)
+            exec_duration_ms = int((time.monotonic() - exec_started) * 1000)
             effect = chain(
                 hooks,
                 Event(
@@ -189,7 +243,10 @@ def _invoke_impl(
                     code=code,
                     value=result.value,
                     error=result.error,
-                    metadata={"stdout": result.stdout},
+                    metadata={
+                        "stdout": result.stdout,
+                        "duration_ms": exec_duration_ms,
+                    },
                 ),
             )
             if effect.abort:

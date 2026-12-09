@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
@@ -52,7 +53,8 @@ DEFAULT_CONNECT_TIMEOUT = 25.0
 DEFAULT_CONNECT_BUDGET = 40.0
 DEFAULT_CALL_TIMEOUT = 300.0
 DEFAULT_CLOSE_TIMEOUT = 20.0
-MAX_RESULT_CHARS = 20_000
+MAX_RESULT_CHARS = 4_000
+MAX_ARG_PREVIEW_CHARS = 500
 MAX_DOC_CHARS = 1_500
 
 
@@ -484,7 +486,10 @@ class McpManager:
 
     # -- binding ------------------------------------------------------------
     def bind(
-        self, emitter: SessionEmitter, cancel_event: threading.Event | None = None
+        self,
+        emitter: SessionEmitter,
+        cancel_event: threading.Event | None = None,
+        trace: Any = None,
     ) -> dict[str, Callable[..., Any]]:
         """Return ``{python_name: callable}`` for every discovered MCP tool."""
         bound: dict[str, Callable[..., Any]] = {}
@@ -502,6 +507,7 @@ class McpManager:
                 tool=tool,
                 emitter=emitter,
                 cancel_event=cancel_event,
+                trace=trace,
             )
         return bound
 
@@ -540,6 +546,7 @@ def _bound_tool(
     tool: Any,
     emitter: SessionEmitter,
     cancel_event: threading.Event | None,
+    trace: Any = None,
 ) -> Callable[..., Any]:
     schema = getattr(tool, "input_schema", None) or {}
     properties: Mapping[str, Any] = schema.get("properties") or {}
@@ -591,6 +598,21 @@ def _bound_tool(
             arguments[original] = value
 
         call_id = f"tool_{uuid.uuid4().hex[:12]}"
+        started = time.monotonic()
+
+        def _trace(kind: str, **fields: Any) -> None:
+            if trace is not None:
+                trace.write(kind, **fields)
+
+        # Keep the ACP rawInput small even if an argument is a file body.
+        display_args = {
+            name: (
+                value
+                if not isinstance(value, str) or len(value) <= MAX_ARG_PREVIEW_CHARS
+                else value[:MAX_ARG_PREVIEW_CHARS] + "… [truncated for display]"
+            )
+            for name, value in arguments.items()
+        }
         emitter.update(
             ToolCallStart(
                 tool_call_id=call_id,
@@ -601,7 +623,7 @@ def _bound_tool(
                 raw_input={
                     "server": server,
                     "tool": tool_name,
-                    "arguments": arguments,
+                    "arguments": display_args,
                 },
                 field_meta={
                     "is_mcp_tool_call": True,
@@ -611,9 +633,19 @@ def _bound_tool(
             )
         )
 
+        def duration_ms() -> int:
+            return int((time.monotonic() - started) * 1000)
+
         try:
             result = manager._call(session, tool_name, arguments, cancel_event)
         except InvokeCancelled:
+            _trace(
+                "tool",
+                tool=f"{server}/{tool_name}",
+                args=arguments,
+                error="cancelled",
+                duration_ms=duration_ms(),
+            )
             raise
         except Exception as exc:  # noqa: BLE001 - transport failure becomes text
             message = f"MCP error: {type(exc).__name__}: {exc}"
@@ -629,6 +661,13 @@ def _bound_tool(
                     raw_output={"error": str(exc)},
                 )
             )
+            _trace(
+                "tool",
+                tool=f"{server}/{tool_name}",
+                args=arguments,
+                error=f"{type(exc).__name__}: {exc}",
+                duration_ms=duration_ms(),
+            )
             return message
 
         text = _render_result(result)
@@ -640,21 +679,39 @@ def _bound_tool(
                     status="failed",
                     content=[
                         ContentToolCallContent(
-                            content=TextContentBlock(text=_short(message, 8_000))
+                            content=TextContentBlock(
+                                text=_short(message, MAX_RESULT_CHARS)
+                            )
                         )
                     ],
-                    raw_output=text,
+                    raw_output=_short(text, MAX_RESULT_CHARS),
                 )
+            )
+            _trace(
+                "tool",
+                tool=f"{server}/{tool_name}",
+                args=arguments,
+                result=text,
+                is_error=True,
+                duration_ms=duration_ms(),
             )
             return message
 
+        display = _short(text, MAX_RESULT_CHARS)
         emitter.update(
             ToolCallProgress(
                 tool_call_id=call_id,
                 status="completed",
-                content=[ContentToolCallContent(content=TextContentBlock(text=text))],
-                raw_output=text,
+                content=[ContentToolCallContent(content=TextContentBlock(text=display))],
+                raw_output=display,
             )
+        )
+        _trace(
+            "tool",
+            tool=f"{server}/{tool_name}",
+            args=arguments,
+            result=text,
+            duration_ms=duration_ms(),
         )
         return text
 

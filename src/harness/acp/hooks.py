@@ -22,12 +22,16 @@ from harness.hooks.base import (
 
 log = logging.getLogger("harness.acp.hooks")
 
-MAX_THOUGHT_CHARS = 20_000
-MAX_EXEC_CHARS = 8_000
-MAX_ERROR_CHARS = 4_000
-# Streaming thought coalescing: flush at most ~10x/sec or every 200 chars.
-STREAM_FLUSH_INTERVAL = 0.1
-STREAM_FLUSH_CHARS = 200
+# ACP payload caps: keep what T3 renders small; the JSONL trace keeps the full
+# data. Large thoughts/tool output make T3's session tab slow to render.
+MAX_THOUGHT_CHARS = 4_000
+MAX_EXEC_CHARS = 2_000
+MAX_ERROR_CHARS = 2_000
+# Streaming thoughts are rare and bounded: ~1 update/sec or every 2000 chars,
+# capped to MAX_STREAM_CHARS per step.
+STREAM_FLUSH_INTERVAL = 1.0
+STREAM_FLUSH_CHARS = 2_000
+MAX_STREAM_CHARS = 8_000
 
 __all__ = ["AcpUpdateHook", "CancelHook", "InvokeCancelled"]
 
@@ -152,6 +156,9 @@ class AcpUpdateHook:
         text = event.message or ""
         if not text:
             return
+        if self._streamed_chars >= MAX_STREAM_CHARS:
+            # Per-step stream cap reached: stop sending (trace keeps the rest).
+            return
         self._chunk_buf.append(text)
         self._chunk_chars += len(text)
         now = time.monotonic()
@@ -170,12 +177,12 @@ class AcpUpdateHook:
         self._chunk_chars = 0
         self._last_flush = time.monotonic()
         self._streamed = True
-        remaining = MAX_THOUGHT_CHARS - self._streamed_chars
+        remaining = MAX_STREAM_CHARS - self._streamed_chars
         if remaining <= 0:
             return True
         if len(text) > remaining:
-            text = text[:remaining]
-            self._streamed_chars = MAX_THOUGHT_CHARS
+            text = text[:remaining] + "\n… [stream truncated; see the local trace]"
+            self._streamed_chars = MAX_STREAM_CHARS
         else:
             self._streamed_chars += len(text)
         step, depth = self._chunk_step or (0, 0)
