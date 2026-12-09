@@ -39,10 +39,15 @@ class Completer(Protocol):
 
 @dataclass
 class ScriptedModel:
-    """Deterministic stub that returns canned assistant replies in order."""
+    """Deterministic stub that returns canned assistant replies in order.
+
+    ``stream=True`` (test-only; enabled by ``HARNESS_STREAM`` in ACP sessions)
+    emits the reply as several chunks so streaming paths can be exercised.
+    """
 
     responses: list[str]
     name: str = "scripted"
+    stream: bool = False
     _i: int = 0
 
     async def complete(self, messages: list[ChatMessage]) -> Completion:
@@ -55,6 +60,18 @@ class ScriptedModel:
         idx = min(self._i, len(self.responses) - 1)
         self._i += 1
         return Completion(content=self.responses[idx], tokens=20, cost_usd=0.0)
+
+    def complete_stream_sync(
+        self, messages: list[ChatMessage], on_chunk: Any
+    ) -> Completion:
+        completion = self.complete_sync(messages)
+        if not self.stream:
+            return completion
+        text = completion.content
+        step = max(1, len(text) // 4)
+        for start in range(0, len(text), step):
+            on_chunk(text[start : start + step])
+        return completion
 
 
 @dataclass
@@ -88,6 +105,57 @@ class PydanticAIModel:
         tokens, cost = _usage_tokens(response)
         return Completion(content=text, tokens=tokens, cost_usd=cost, raw=response)
 
+    def complete_stream_sync(
+        self, messages: list[ChatMessage], on_chunk: Any
+    ) -> Completion:
+        """Stream via ``pydantic_ai.direct.model_request_stream_sync``.
+
+        ``StreamedResponseSync`` must be entered, iterated and exited on the
+        same thread (this worker thread). Models without ``request_stream``
+        raise ``NotImplementedError``; fall back to the non-streaming call,
+        emitting the whole reply as a single chunk if nothing was streamed.
+        """
+        try:
+            from pydantic_ai.direct import model_request_stream_sync
+        except ImportError:  # pragma: no cover - very old SDK
+            completion = self.complete_sync(messages)
+            on_chunk(completion.content)
+            return completion
+
+        params = ModelRequestParameters(function_tools=[], allow_text_output=True)
+        emitted = False
+
+        def emit(text: str) -> None:
+            nonlocal emitted
+            if text:
+                emitted = True
+                on_chunk(text)
+
+        try:
+            with model_request_stream_sync(
+                self.resolve(),
+                _to_model_messages(messages),
+                model_request_parameters=params,
+            ) as stream:
+                for event in stream:
+                    emit(_stream_event_text(event))
+                response = stream.response
+        except NotImplementedError:
+            completion = self.complete_sync(messages)
+            if not emitted:
+                emit(completion.content)
+            return completion
+
+        if not isinstance(response, ModelResponse):
+            response = getattr(response, "model_response", response)
+        tokens, cost = _usage_tokens(response)
+        return Completion(
+            content=_response_text(response),
+            tokens=tokens,
+            cost_usd=cost,
+            raw=response,
+        )
+
 
 def resolve_completer(model: str | Model | Completer) -> Completer:
     # Prefer objects that expose complete_sync (ScriptedModel, GatewayModel, …)
@@ -119,6 +187,24 @@ def _response_text(response: ModelResponse) -> str:
         if isinstance(text, str):
             chunks.append(text)
     return "".join(chunks)
+
+
+def _stream_event_text(event: Any) -> str:
+    """Text payload of a Pydantic AI stream event (PartEnd is ignored)."""
+    try:
+        from pydantic_ai.messages import (
+            PartDeltaEvent,
+            PartStartEvent,
+            TextPart,
+            TextPartDelta,
+        )
+    except ImportError:  # pragma: no cover
+        return ""
+    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+        return event.part.content or ""
+    if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+        return event.delta.content_delta or ""
+    return ""
 
 
 def _usage_tokens(response: ModelResponse) -> tuple[int, float]:
@@ -162,8 +248,13 @@ async def complete_async(
 def complete_sync(
     model: str | Model | Completer,
     messages: list[ChatMessage],
+    on_chunk: Any = None,
 ) -> Completion:
     completer = resolve_completer(model)
+    if on_chunk is not None:
+        stream = getattr(completer, "complete_stream_sync", None)
+        if callable(stream):
+            return stream(messages, on_chunk)
     sync = getattr(completer, "complete_sync", None)
     if callable(sync):
         return sync(messages)

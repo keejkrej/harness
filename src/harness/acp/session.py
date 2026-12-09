@@ -1,0 +1,427 @@
+"""Session state, env-driven model catalog, config options and prompt conversion."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import threading
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from acp.schema import SessionConfigOptionSelect, SessionConfigSelectOption
+
+from harness.llm import ScriptedModel
+from harness.protocol import CodeOnlyProtocol
+
+log = logging.getLogger("harness.acp.session")
+
+MODEL_CONFIG_ID = "model"
+MAX_STEPS_CONFIG_ID = "max_steps"
+MAX_STEPS_CHOICES: tuple[int, ...] = (10, 30, 60, 120)
+MAX_PROMPT_NOTES = 20_000
+HISTORY_MAX_TURNS = 20
+SESSION_DIR_ENV = "HARNESS_SESSION_DIR"
+
+
+class ModelNotConfigured(RuntimeError):
+    """Raised at startup when neither ``HARNESS_MODEL`` nor ``HARNESS_SCRIPT`` is set."""
+
+
+# ---------------------------------------------------------------------------
+# Conversation history persistence (for session/resume after a restart)
+# ---------------------------------------------------------------------------
+class SessionHistoryStore:
+    """JSON files of prior turns so ``session/resume`` survives a restart."""
+
+    def __init__(self, root: str | Path | None = None) -> None:
+        base = root or os.environ.get(SESSION_DIR_ENV)
+        self._root = Path(base) if base else Path.home() / ".harness" / "sessions"
+        self._lock = threading.Lock()
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def path_for(self, session_id: str) -> Path:
+        safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", session_id) or "session"
+        return self._root / f"{safe}.json"
+
+    def load(self, session_id: str) -> list[dict[str, str]]:
+        """Read prior turns; malformed or missing files yield ``[]``."""
+        path = self.path_for(session_id)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except Exception:  # noqa: BLE001 - corrupt history must not break resume
+            log.warning("ignoring unreadable session history at %s", path)
+            return []
+        if not isinstance(raw, list):
+            return []
+        turns: list[dict[str, str]] = []
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            user = item.get("user")
+            assistant = item.get("assistant")
+            if isinstance(user, str) and isinstance(assistant, str):
+                turns.append({"user": user, "assistant": assistant})
+        return turns[-HISTORY_MAX_TURNS:]
+
+    def save(self, session_id: str, history: list[dict[str, str]]) -> None:
+        """Atomically persist the last ``HISTORY_MAX_TURNS`` turns."""
+        path = self.path_for(session_id)
+        payload = history[-HISTORY_MAX_TURNS:]
+        try:
+            with self._lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - history is best effort
+            log.warning("failed to persist session history at %s", path, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# ACP system prompt
+# ---------------------------------------------------------------------------
+@dataclass
+class AcpProtocol(CodeOnlyProtocol):
+    """Code-only protocol with an ACP/T3 Code preamble and MCP tool hints."""
+
+    mcp_tools: tuple[str, ...] = ()
+
+    def system_prompt(self, *, recursion_enabled: bool) -> str:
+        base = super().system_prompt(recursion_enabled=recursion_enabled)
+        lines = [
+            "",
+            "You are editing the user's project through T3 Code over the Agent Client",
+            "Protocol (ACP). The session cwd is the project workspace.",
+            "- Use read_file / write_file / list_dir / run_command for workspace work",
+            "  instead of open(), pathlib or subprocess directly, so the client sees and",
+            "  approves each action.",
+            "- Attached resources in the task text are context, not user prose.",
+            "- Do not print() tool results or intermediate values: the client already",
+            "  shows tool calls and command output. Keep the returned answer concise.",
+        ]
+        if self.mcp_tools:
+            names = ", ".join(sorted(self.mcp_tools)[:40])
+            lines += [
+                "- Integration tools from MCP servers are bound as mcp_<server>_<tool>",
+                "  functions; call them like normal functions.",
+                f"  Available MCP tools: {names}",
+            ]
+        lines += [
+            "- Finish by returning a concise summary of the changes you made and any",
+            "  tests/commands you ran.",
+        ]
+        return base + "\n" + "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Environment / model catalog
+# ---------------------------------------------------------------------------
+def load_model_catalog(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return the model catalog from ``HARNESS_MODEL`` + ``HARNESS_MODELS``."""
+    environ: Mapping[str, str] = os.environ if env is None else env
+    default = (environ.get("HARNESS_MODEL") or "").strip()
+    if not default:
+        if environ.get("HARNESS_SCRIPT"):
+            default = "scripted"
+        else:
+            raise ModelNotConfigured(
+                "HARNESS_MODEL is not set. Set HARNESS_MODEL=<model spec> "
+                "(or HARNESS_SCRIPT for a scripted model) before starting harness-acp."
+            )
+    catalog = [default]
+    for raw in (environ.get("HARNESS_MODELS") or "").split(","):
+        spec = raw.strip()
+        if spec and spec not in catalog:
+            catalog.append(spec)
+    return catalog
+
+
+def scripted_payload(env: Mapping[str, str] | None = None) -> list[str]:
+    """Parse ``HARNESS_SCRIPT`` (a JSON array of assistant replies)."""
+    environ: Mapping[str, str] = os.environ if env is None else env
+    raw = environ.get("HARNESS_SCRIPT")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return [raw]
+    if isinstance(data, list):
+        return [str(item) for item in data]
+    return [str(data)]
+
+
+def resolve_model(spec: str) -> Any:
+    """Turn a model spec into something ``ConfigOverride(model=...)`` accepts.
+
+    ``ScriptedModel`` is stateful, so a fresh instance is returned on every call.
+    ``HARNESS_STREAM=1`` makes the scripted stub emit chunks (test-only).
+    """
+    if spec == "scripted":
+        return ScriptedModel(
+            responses=scripted_payload(),
+            stream=_truthy(os.environ.get("HARNESS_STREAM")),
+        )
+    if spec.startswith("gateway:"):
+        from harness.gateway import vercel_model
+
+        return vercel_model(spec.split(":", 1)[1])
+    return spec
+
+
+def _truthy(raw: str | None) -> bool:
+    return (raw or "").strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def parse_recursion(env: Mapping[str, str] | None = None) -> bool:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    raw = (environ.get("HARNESS_RECURSION") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return True
+
+
+def parse_max_steps(env: Mapping[str, str] | None = None) -> int:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    raw = (environ.get("HARNESS_MAX_STEPS") or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 30
+    return value if value > 0 else 30
+
+
+def parse_exec_timeout(env: Mapping[str, str] | None = None) -> float | None:
+    environ: Mapping[str, str] = os.environ if env is None else env
+    raw = (environ.get("HARNESS_EXEC_TIMEOUT") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+@dataclass
+class Session:
+    """Mutable per-conversation state."""
+
+    session_id: str
+    cwd: str
+    catalog: list[str]
+    model_spec: str
+    max_steps: int
+    recursion_enabled: bool = True
+    exec_timeout: float | None = None
+    client_reads_files: bool = False
+    client_writes_files: bool = False
+    history: list[dict[str, str]] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cached_model: Any = field(default=None, repr=False)
+    cached_model_spec: str | None = field(default=None, repr=False)
+    mcp: Any = field(default=None, repr=False)
+
+    def model(self) -> Any:
+        """Resolve the session model, caching it per session (never across sessions).
+
+        Stateful models such as ``ScriptedModel`` keep their cursor for the whole
+        conversation, so a multi-turn script advances between prompts.
+        """
+        if self.cached_model is None or self.cached_model_spec != self.model_spec:
+            self.cached_model = resolve_model(self.model_spec)
+            self.cached_model_spec = self.model_spec
+        return self.cached_model
+
+
+def new_session_id() -> str:
+    return f"sess_{uuid.uuid4().hex}"
+
+
+def _max_steps_choices(session: Session) -> list[int]:
+    """Preset step counts plus the session's current value, sorted."""
+    choices = set(MAX_STEPS_CHOICES)
+    choices.add(session.max_steps)
+    return sorted(choices)
+
+
+def build_config_options(session: Session) -> list[SessionConfigOptionSelect]:
+    """The ``session/set_config_option`` catalog shown by ACP clients (T3 Code)."""
+    model_option = SessionConfigOptionSelect(
+        id=MODEL_CONFIG_ID,
+        name="Model",
+        description="Model spec used for prompts in this session.",
+        category="model",
+        type="select",
+        current_value=session.model_spec,
+        options=[
+            SessionConfigSelectOption(value=spec, name=spec)
+            for spec in session.catalog
+        ],
+    )
+    max_steps_option = SessionConfigOptionSelect(
+        id=MAX_STEPS_CONFIG_ID,
+        name="Max steps",
+        description="Maximum number of model/tool steps per prompt.",
+        category="model_config",
+        type="select",
+        current_value=str(session.max_steps),
+        options=[
+            SessionConfigSelectOption(value=str(choice), name=str(choice))
+            for choice in _max_steps_choices(session)
+        ],
+    )
+    return [model_option, max_steps_option]
+
+
+def apply_initial_config_options(
+    session: Session, config_options: list[Any] | None
+) -> None:
+    """Apply ``session/new`` initial config options (model / max_steps).
+
+    Unknown ids and out-of-range values are ignored so a client can send a
+    superset of our options.
+    """
+    for option in config_options or []:
+        config_id = _field(option, "config_id", "configId", "id")
+        value = _field(option, "value", "current_value", "currentValue")
+        if not isinstance(config_id, str):
+            continue
+        if config_id == MODEL_CONFIG_ID:
+            if isinstance(value, str) and value in session.catalog:
+                session.model_spec = value
+        elif config_id == MAX_STEPS_CONFIG_ID:
+            try:
+                parsed = int(str(value))
+            except (TypeError, ValueError):
+                continue
+            if parsed > 0:
+                session.max_steps = parsed
+
+
+# ---------------------------------------------------------------------------
+# Prompt content conversion
+# ---------------------------------------------------------------------------
+def _field(block: Any, *names: str, default: Any = None) -> Any:
+    """Read a field from either a Pydantic model or a plain dict."""
+    for name in names:
+        if isinstance(block, Mapping):
+            if name in block and block[name] is not None:
+                return block[name]
+        else:
+            value = getattr(block, name, None)
+            if value is not None:
+                return value
+    return default
+
+
+def _block_type(block: Any) -> str | None:
+    value = _field(block, "type")
+    return value if isinstance(value, str) else None
+
+
+def file_uri_to_path(uri: str) -> str | None:
+    """Best-effort ``file://`` URI to filesystem path conversion."""
+    parsed = urlparse(uri)
+    if parsed.scheme != "file":
+        return None
+    path = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc not in {"", "localhost"}:
+        path = f"//{parsed.netloc}{path}"
+    if os.name == "nt" and len(path) > 2 and path[0] == "/" and path[2] == ":":
+        path = path[1:]
+    return path or None
+
+
+def _describe_resource_link(block: Any) -> str:
+    uri = str(_field(block, "uri", default="") or "")
+    path = file_uri_to_path(uri) or uri
+    name = _field(block, "name")
+    title = _field(block, "title")
+    description = _field(block, "description")
+    label = title or name or path
+    note = f"- resource_link: {path}"
+    if label and label != path:
+        note += f" ({label})"
+    if description:
+        note += f" — {description}"
+    return note
+
+
+def _describe_embedded_resource(block: Any) -> str:
+    resource = _field(block, "resource")
+    if resource is None:
+        return "- resource: (empty embedded resource)"
+    uri = str(_field(resource, "uri", default="") or "")
+    mime = _field(resource, "mime_type", "mimeType")
+    text = _field(resource, "text")
+    header = "- resource: embedded content"
+    if uri:
+        header += f" from {uri}"
+    if mime:
+        header += f" [{mime}]"
+    if isinstance(text, str):
+        clipped = text
+        if len(clipped) > MAX_PROMPT_NOTES:
+            clipped = clipped[:MAX_PROMPT_NOTES] + "\n… [truncated]"
+        return f"{header}\n```\n{clipped}\n```"
+    if _field(resource, "blob") is not None:
+        return f"{header}\n(binary blob content is not supported and was omitted)"
+    return header
+
+
+def build_task(prompt: list[Any]) -> str:
+    """Compose the harness ``task`` string from ACP prompt content blocks."""
+    texts: list[str] = []
+    notes: list[str] = []
+    for block in prompt or []:
+        kind = _block_type(block)
+        if kind in {None, "text"}:
+            text = _field(block, "text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+            continue
+        if kind == "resource_link":
+            notes.append(_describe_resource_link(block))
+            continue
+        if kind == "resource":
+            notes.append(_describe_embedded_resource(block))
+            continue
+        if kind == "image":
+            notes.append(
+                "- image: omitted (this agent does not advertise image prompt "
+                "capabilities)"
+            )
+            continue
+        if kind == "audio":
+            notes.append(
+                "- audio: omitted (this agent does not advertise audio prompt "
+                "capabilities)"
+            )
+            continue
+        notes.append(f"- {kind}: unsupported content block, ignored")
+
+    task = "\n\n".join(texts).strip()
+    if notes:
+        section = "Attached content (not part of the user text):\n" + "\n".join(notes)
+        task = f"{task}\n\n{section}" if task else section
+    return task
