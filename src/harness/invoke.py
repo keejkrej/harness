@@ -63,6 +63,17 @@ def _split_args(
     return hooks, override
 
 
+def _trace_message(message: ChatMessage) -> dict[str, Any]:
+    """Trace record for one transcript message (images summarized, not inlined)."""
+    record: dict[str, Any] = {"role": message.role, "content": message.content}
+    if message.images:
+        record["images"] = [
+            {"mime_type": image.mime_type, "bytes": len(image.data)}
+            for image in message.images
+        ]
+    return record
+
+
 def _merge_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     # Explicit invoke kwargs shadow scoped names for this call only (practical for
     # LLM-authored code). Scoped values still apply to names not re-passed.
@@ -92,6 +103,7 @@ def _chunk_callback(
 def _invoke_impl(
     *positional: Any,
     return_result: bool = False,
+    images: list[Any] | None = None,
     **inputs: Any,
 ) -> Any:
     """Synchronous agent loop — safe to call recursively from the REPL."""
@@ -136,7 +148,11 @@ def _invoke_impl(
             role="system",
             content=protocol.system_prompt(recursion_enabled=recursion_enabled),
         ),
-        ChatMessage(role="user", content=protocol.user_prompt(merged)),
+        ChatMessage(
+            role="user",
+            content=protocol.user_prompt(merged),
+            images=list(images or []),
+        ),
     ]
     # Only request token streaming when a hook actually consumes chunks (the ACP
     # hook does); library users keep the plain non-streaming call.
@@ -157,7 +173,7 @@ def _invoke_impl(
                         "transcript_chars": transcript_chars,
                         # For traces: the exact transcript sent this step.
                         "messages": [
-                            {"role": m.role, "content": m.content} for m in messages
+                            _trace_message(m) for m in messages
                         ],
                         "model": _model_name(config.model),
                     },
@@ -313,17 +329,33 @@ def invoke(
 ) -> InvokeResult: ...
 
 
-def invoke(*positional: Any, return_result: bool = False, **inputs: Any) -> Any:
-    """Synchronous invoke. Safe to call from REPL sub-invokes."""
-    return _invoke_impl(*positional, return_result=return_result, **inputs)
+def invoke(
+    *positional: Any,
+    return_result: bool = False,
+    images: list[Any] | None = None,
+    **inputs: Any,
+) -> Any:
+    """Synchronous invoke. Safe to call from REPL sub-invokes.
+
+    ``images`` attaches :class:`harness.llm.ImagePart` objects to the first user
+    message so multimodal models can see them.
+    """
+    return _invoke_impl(
+        *positional, return_result=return_result, images=images, **inputs
+    )
 
 
 async def ainvoke(
     *positional: Any,
     return_result: bool = False,
+    images: list[Any] | None = None,
     **inputs: Any,
 ) -> Any:
     """Async wrapper around the sync agent loop (runs in a worker thread)."""
     return await asyncio.to_thread(
-        _invoke_impl, *positional, return_result=return_result, **inputs
+        _invoke_impl,
+        *positional,
+        return_result=return_result,
+        images=images,
+        **inputs,
     )

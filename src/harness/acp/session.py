@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import binascii
 import json
 import logging
 import os
@@ -17,7 +18,13 @@ from urllib.parse import unquote, urlparse
 
 from acp.schema import SessionConfigOptionSelect, SessionConfigSelectOption
 
-from harness.llm import ScriptedModel
+from harness.llm import (
+    MAX_IMAGE_BYTES,
+    ImagePart,
+    ScriptedModel,
+    image_from_base64,
+    sniff_image_mime,
+)
 from harness.protocol import CodeOnlyProtocol
 
 log = logging.getLogger("harness.acp.session")
@@ -413,14 +420,236 @@ def describe_blocks(prompt: list[Any]) -> list[dict[str, Any]]:
         elif kind == "resource":
             resource = _field(block, "resource")
             entry["path"] = str(_field(resource, "uri", default="") or "")
+        elif kind == "image":
+            data = _field(block, "data")
+            entry["mime_type"] = _field(block, "mime_type", "mimeType")
+            entry["base64_chars"] = len(data) if isinstance(data, str) else 0
         described.append(entry)
     return described
 
 
-def build_task(prompt: list[Any]) -> str:
-    """Compose the harness ``task`` string from ACP prompt content blocks."""
+_ATTACHED_IMAGE_RE = re.compile(
+    r'\[Attached image "(?P<name>[^"]*)" is saved at: (?P<path>[^\]]+)\]'
+)
+
+_ATTACHED = "attached"
+_NOT_ATTACHED = "not attached"
+T3_USERDATA_ENV = "T3_USERDATA_DIR"
+#: Amplification guards: a single prompt can never attach more than this many
+#: images or this many total bytes, regardless of how many prompts/blocks say so.
+MAX_IMAGES_PER_PROMPT = 8
+MAX_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
+#: Keep at most this many distinct drop reasons in the trace (cheap, bounded).
+MAX_TRACE_DROP_REASONS = 8
+
+
+@dataclass
+class ImageExtraction:
+    """Outcome of pulling images out of an ACP prompt.
+
+    * ``images`` — decodable, in-budget images ready to attach.
+    * ``block_status`` — one entry per ACP ``image`` block, in prompt order:
+      ``"attached"`` or ``"not attached"`` (drives the model-visible notes).
+    * ``placeholder_attempted`` / ``placeholder_failed`` — T3 text fallback.
+    * ``drop_reasons`` — bounded, detailed reasons for the trace only.
+    """
+
+    images: list[ImagePart] = field(default_factory=list)
+    block_status: list[str] = field(default_factory=list)
+    placeholder_attempted: int = 0
+    placeholder_failed: int = 0
+    dropped: int = 0
+    drop_reasons: list[str] = field(default_factory=list)
+    total_bytes: int = 0
+
+    def drop(self, reason: str) -> None:
+        self.dropped += 1
+        if len(self.drop_reasons) < MAX_TRACE_DROP_REASONS:
+            self.drop_reasons.append(reason)
+
+    @property
+    def skipped_count(self) -> int:
+        return self.dropped
+
+
+def _accept_image(result: ImageExtraction, image: ImagePart) -> bool:
+    """Append an image if the per-prompt count/byte caps still allow it."""
+    if len(result.images) >= MAX_IMAGES_PER_PROMPT:
+        result.drop("image count limit reached")
+        return False
+    if result.total_bytes + len(image.data) > MAX_IMAGE_TOTAL_BYTES:
+        result.drop("total image size limit reached")
+        return False
+    result.images.append(image)
+    result.total_bytes += len(image.data)
+    return True
+
+
+def _normalise_image_mime(mime: str) -> str:
+    normalised = (mime or "").strip().lower()
+    return "image/jpeg" if normalised == "image/jpg" else normalised
+
+
+def _decode_image_block(block: Any) -> tuple[ImagePart | None, str]:
+    """Decode one ACP ``image`` block, returning ``(image, status)``."""
+    data = _field(block, "data")
+    if not isinstance(data, str) or not data:
+        return None, "empty image data"
+    mime = _field(block, "mime_type", "mimeType")
+    mime = mime if isinstance(mime, str) and mime else "image/png"
+    if not mime.strip().lower().startswith("image/"):
+        return None, f"unsupported mime type {mime!r}"
+    uri = _field(block, "uri")
+    name = os.path.basename(file_uri_to_path(str(uri)) or "") if uri else None
+    try:
+        part = image_from_base64(data, mime_type=mime, name=name or None)
+    except (binascii.Error, IndexError, ValueError) as exc:
+        log.warning("dropping image content block: %s", exc)
+        return None, f"undecodable image block ({exc})"
+    sniffed = sniff_image_mime(part.data)
+    if sniffed is None:
+        return None, "image content is not a recognised format"
+    if _normalise_image_mime(mime) != sniffed:
+        return None, f"declared mime {mime!r} does not match content {sniffed}"
+    return ImagePart(data=part.data, mime_type=sniffed, name=part.name), _ATTACHED
+
+
+def _t3_attachment_roots() -> list[Path]:
+    override = os.environ.get(T3_USERDATA_ENV)
+    base = Path(override) if override else Path.home() / ".t3" / "userdata"
+    return [base / "attachments"]
+
+
+def _allowed_image_roots(cwd: str | None) -> list[Path]:
+    """Directories an attached-image path may live in (cwd + T3 attachments)."""
+    candidates: list[Path] = []
+    if cwd:
+        candidates.append(Path(cwd))
+    candidates.extend(_t3_attachment_roots())
+    roots: list[Path] = []
+    for root in candidates:
+        try:
+            roots.append(root.resolve())
+        except (OSError, ValueError):
+            continue
+    return roots
+
+
+def _within_any(path: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        try:
+            if path == root or path.is_relative_to(root):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _load_placeholder_image(
+    path_str: str,
+    roots: list[Path],
+    display_name: str | None,
+    seen: set[str],
+) -> tuple[ImagePart | None, str]:
+    try:
+        raw = Path(path_str.strip())
+    except (OSError, ValueError):
+        return None, "invalid path"
+    if not raw.is_absolute():
+        return None, "path is not absolute"
+    try:
+        # ``strict`` + ``resolve`` follows symlinks: a link that escapes the
+        # allowlist resolves outside it and is rejected by the check below.
+        # ValueError covers an embedded NUL byte (POSIX) and Path validation.
+        resolved = raw.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return None, "path does not exist"
+    if not _within_any(resolved, roots):
+        return None, "path is outside the allowed attachment roots"
+    # Dedupe by resolved path (normalised for Windows case) before reading, so a
+    # prompt repeating one placeholder cannot force repeated reads.
+    key = os.path.normcase(str(resolved))
+    if key in seen:
+        return None, "duplicate attachment"
+    seen.add(key)
+    try:
+        if not resolved.is_file():
+            return None, "path is not a file"
+        size = resolved.stat().st_size
+    except OSError:
+        return None, "path is unreadable"
+    if size > MAX_IMAGE_BYTES:
+        return None, f"file is too large ({size} bytes > {MAX_IMAGE_BYTES})"
+    try:
+        data = resolved.read_bytes()
+    except OSError:
+        return None, "path is unreadable"
+    if len(data) > MAX_IMAGE_BYTES:
+        return None, "file grew past the size cap"
+    sniffed = sniff_image_mime(data)
+    if sniffed is None:
+        return None, "content is not a recognised image"
+    name = display_name or raw.name
+    return ImagePart(data=data, mime_type=sniffed, name=name), _ATTACHED
+
+
+def extract_images_detailed(
+    prompt: list[Any], cwd: str | None = None
+) -> ImageExtraction:
+    """Collect images from an ACP prompt, bounded and with drop reasons."""
+    result = ImageExtraction()
+    texts: list[str] = []
+    for block in prompt or []:
+        kind = _block_type(block)
+        if kind == "image":
+            image, status = _decode_image_block(block)
+            if image is None:
+                result.drop(status)
+                result.block_status.append(_NOT_ATTACHED)
+            elif _accept_image(result, image):
+                result.block_status.append(_ATTACHED)
+            else:
+                result.block_status.append(_NOT_ATTACHED)
+        elif kind in {None, "text"}:
+            text = _field(block, "text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+    # T3 degrades attachments to placeholder text; only fall back when no ACP
+    # image block produced an image (avoids double-attaching).
+    if not result.images and texts:
+        roots = _allowed_image_roots(cwd)
+        seen: set[str] = set()
+        for text in texts:
+            for match in _ATTACHED_IMAGE_RE.finditer(text):
+                result.placeholder_attempted += 1
+                image, status = _load_placeholder_image(
+                    match.group("path"), roots, match.group("name") or None, seen
+                )
+                if image is None:
+                    result.placeholder_failed += 1
+                    result.drop(status)
+                elif not _accept_image(result, image):
+                    result.placeholder_failed += 1
+    return result
+
+
+def extract_images(prompt: list[Any], cwd: str | None = None) -> list[ImagePart]:
+    """Collect the images carried by an ACP prompt (blocks first, then paths)."""
+    return extract_images_detailed(prompt, cwd).images
+
+
+def build_task(prompt: list[Any], extraction: ImageExtraction) -> str:
+    """Compose the harness ``task`` string from ACP prompt content blocks.
+
+    ``extraction`` (from :func:`extract_images_detailed`) is required so the
+    image notes are always honest: "attached" only for images we produced,
+    a single generic "not attached" otherwise (never a per-path drop reason,
+    which would be a local-filesystem existence/size oracle).
+    """
     texts: list[str] = []
     notes: list[str] = []
+    block_index = 0
+    any_not_attached = False
     for block in prompt or []:
         kind = _block_type(block)
         if kind in {None, "text"}:
@@ -435,10 +664,16 @@ def build_task(prompt: list[Any]) -> str:
             notes.append(_describe_embedded_resource(block))
             continue
         if kind == "image":
-            notes.append(
-                "- image: omitted (this agent does not advertise image prompt "
-                "capabilities)"
+            status = (
+                extraction.block_status[block_index]
+                if block_index < len(extraction.block_status)
+                else _NOT_ATTACHED
             )
+            block_index += 1
+            if status == _ATTACHED:
+                notes.append("- image: attached to this prompt as an image part")
+            else:
+                any_not_attached = True
             continue
         if kind == "audio":
             notes.append(
@@ -447,6 +682,11 @@ def build_task(prompt: list[Any]) -> str:
             )
             continue
         notes.append(f"- {kind}: unsupported content block, ignored")
+
+    # One generic note for any/all drops: never a per-path existence/size oracle
+    # and never amplified by a prompt repeating many bad attachments.
+    if any_not_attached or extraction.placeholder_failed:
+        notes.append("- image: not attached")
 
     task = "\n\n".join(texts).strip()
     if notes:

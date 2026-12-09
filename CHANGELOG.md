@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- Trace redaction fixed: secrets are now redacted inside each record string *before* `json.dumps`, so a token next to a quote/backslash can no longer corrupt the JSONL (previously produced unparseable lines)
+- ACP image / multimodal prompts: `PromptCapabilities(image=True)`, real `image` content blocks and T3's `[Attached image "…" is saved at: …]` placeholder text are decoded into image parts on the first user message (`invoke(images=…)`, `harness.llm.ImagePart`); OpenAI HTTP and Pydantic AI models send them as `image_url` / `BinaryContent` parts
+- Image attachments are bounded and sandboxed: placeholder paths must resolve inside the session `cwd` or `T3_USERDATA_DIR/attachments` (symlink-escape and NUL safe), magic bytes are sniffed (PNG/JPEG/GIF/WebP), deduped by path, and capped at 10 MiB each / 8 images / 32 MiB total per prompt; malformed prompts degrade to "no images" instead of erroring
+- Trace redaction now fails closed past the deep-nesting cap (deep subtrees are replaced, never serialized unredacted)
+
 ## 0.3.1
 
 - Automatic per-session JSONL traces (`~/.harness/logs/acp`, `HARNESS_LOG_DIR`) with full model transcripts, raw responses, tool calls and results; secrets redacted

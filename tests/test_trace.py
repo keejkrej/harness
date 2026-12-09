@@ -113,8 +113,92 @@ def test_trace_hook_records_llm_and_exec_events(tmp_path):
     assert records[2]["value"] == 1
 
 
-def test_session_trace_never_raises_on_bad_values(tmp_path):
+def test_secret_past_redact_depth_cap_fails_closed(tmp_path):
+    trace = SessionTrace("sess_depth", log_dir=tmp_path)
+    secret = "Authorization: Bearer abc+def/ghi=jk"
+
+    # Below the depth cap: the normal walk must redact it.
+    shallow: dict = {}
+    node = shallow
+    for _ in range(150):
+        child: dict = {}
+        node["n"] = child
+        node = child
+    node["auth"] = secret
+    trace.write("tool", shallow=shallow)
+
+    # Past the depth cap: the subtree must be replaced, never serialized raw.
+    deep: dict = {}
+    node = deep
+    for _ in range(250):
+        child = {}
+        node["n"] = child
+        node = child
+    node["auth"] = secret
+    trace.write("tool", deep=deep)
+    trace.close()
+
+    text = trace.path.read_text(encoding="utf-8")
+    assert "abc+def/ghi=jk" not in text
+    assert "[REDACTED]" in text
+    _records(trace.path)  # every line stays valid JSON
+
     trace = SessionTrace("sess_odd", log_dir=tmp_path)
     trace.write("tool", result=object())  # non-serializable -> repr via default
+
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+    trace.write("tool", cyclic=cyclic)
+
+    deep: dict = {}
+    node = deep
+    for _ in range(3000):
+        child: dict = {}
+        node["n"] = child
+        node = child
+    trace.write("tool", deep=deep)
+
     trace.close()
+    # The well-formed record survives; the pathological ones fail closed
+    # (best-effort tracing) instead of raising out of ``write``.
     assert _records(trace.path)[0]["event"] == "tool"
+
+
+
+def test_redaction_never_breaks_json(tmp_path, monkeypatch):
+    token = "sk-live-abcdefghijklmnop1234"
+    bearer = "sk-abcdefghijklmnopqrstu"
+    ant_key = "sk-ant-abcdefghijklmnopqrstu"
+    env_key = "sk-env-secret-abcdef123456"
+    monkeypatch.setenv("OPENAI_API_KEY", env_key)
+
+    trace = SessionTrace("sess_redact", log_dir=tmp_path)
+    trace.write(
+        "tool",
+        header=f"Authorization: Bearer {token}",
+        # Token immediately before a real quote (becomes an escaped quote in JSON).
+        token_before_quote=f'Authorization: Bearer {bearer}" trailing',
+        # Token immediately before an escaped quote sequence in the raw string.
+        token_before_escaped_quote=f'Authorization: Bearer {bearer}\\" next',
+        sk_literal=f"key {ant_key} done",
+        env=f"export OPENAI_API_KEY={env_key}",
+        unicode_text="em\u2014dash and \u2192 arrow",
+        nested=[{"auth": f"Bearer {token}"}, {"k": f"sk-{bearer[3:]}"}],
+    )
+    trace.close()
+
+    text = trace.path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert len(lines) == 1
+
+    # The whole point: redaction must not corrupt the JSONL line.
+    record = json.loads(lines[0])
+    for secret in (token, bearer, ant_key, env_key):
+        assert secret not in text
+    assert "[REDACTED]" in text
+
+    assert "\u2014" in record["unicode_text"]
+    assert "\u2192" in record["unicode_text"]
+    assert isinstance(record["nested"], list)
+    assert record["nested"][0]["auth"] == "Bearer [REDACTED]"
+
