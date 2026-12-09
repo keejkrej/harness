@@ -19,6 +19,67 @@ pip install -e ".[dev]"
 
 Set a provider key the same way Pydantic AI expects, e.g. `OPENAI_API_KEY`.
 
+## T3 Code / ACP
+
+Harness also ships an [Agent Client Protocol](https://agentclientprotocol.com/) (ACP v1) stdio server, so it can be registered in T3 Code as a **Custom ACP** provider.
+
+```bash
+pip install -e ".[dev]"   # from a checkout
+# pip install harness     # once published
+```
+
+In T3 Code: **Settings → Providers → Add provider → Custom ACP**.
+
+| Field | Value |
+| --- | --- |
+| Agent executable | `harness-acp` (or `python -m harness.acp`) |
+| Arguments | none |
+
+Then set environment variables on the provider card. `HARNESS_MODEL` is required; add the provider key the model needs:
+
+```bash
+HARNESS_MODEL=openai:gpt-4.1-mini
+OPENAI_API_KEY=sk-...
+```
+
+```bash
+HARNESS_MODEL=gateway:anthropic/claude-sonnet-4.5
+AI_GATEWAY_API_KEY=...
+```
+
+`HARNESS_MODEL` is still required — `HARNESS_MODELS` only **adds** choices to the picker's list (it is a superset; the default stays `HARNESS_MODEL`):
+
+```bash
+HARNESS_MODEL=openai:gpt-4.1-mini
+HARNESS_MODELS=openai:gpt-4.1-mini,anthropic:claude-sonnet-4.5
+```
+
+`gateway:<provider/model>` goes through the Vercel AI Gateway helper; `scripted` exists only for tests.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `HARNESS_MODEL` | yes | Default model spec used for the session |
+| `HARNESS_MODELS` | no | Comma-separated specs added to the model picker (does not replace `HARNESS_MODEL`) |
+| `HARNESS_MAX_STEPS` | no | Step cap per prompt (default 30) |
+| `HARNESS_RECURSION` | no | `0` / `false` disables the recursive `invoke` tool |
+| `HARNESS_EXEC_TIMEOUT` | no | Best-effort per-cell timeout in seconds (default: no timeout; see caveat below) |
+| `HARNESS_SESSION_DIR` | no | Where conversation history is persisted for `session/resume` (default `~/.harness/sessions`) |
+| `HARNESS_SCRIPT` | no | Test-only JSON array for `ScriptedModel` |
+
+Caveat for `HARNESS_EXEC_TIMEOUT`: it is **advisory / best-effort**, and the T3 provider card does not set it. The cell runs in a worker thread (with context propagation, so nested `invoke` keeps the session model and hooks), but Python cannot forcibly interrupt a running cell — the worker is joined when the `ThreadPoolExecutor` block exits, so the timeout only surfaces once the cell finishes. A hung cell (blocking C call, infinite loop) can still block the turn.
+
+**In the session.** T3 shows a `model` picker and a `max_steps` session option, tool-call cards, and ACP permission prompts. Each prompt runs a fresh `invoke` REPL with the prior turns passed as `conversation_history`.
+
+**Streaming.** Model output is streamed while a step is in flight: a cheap `Model step N…` heartbeat arrives at the start of every step, then the model's reasoning/code is streamed as `agent_thought_chunk` updates. The Vercel AI Gateway streams over OpenAI-compatible **SSE** (`POST /chat/completions` with `"stream": true`), and Pydantic AI models stream through `model_request_stream_sync`; models that don't implement streaming (custom `Model` subclasses) automatically fall back to the non-streaming request. Deltas are coalesced (flush every ~100 ms or ~200 chars, plus a final flush) so per-token updates don't flood the ACP pipe. `session/cancel` aborts mid-stream: the chunk callback raises and the HTTP stream closes promptly. If the Gateway rejects `stream: true` before any chunk, the request falls back to the non-streaming call; once chunks have been sent, errors surface instead of duplicating output. `HARNESS_STREAM=1` makes the test-only `scripted` model emit chunks.
+
+**Tools.** ACP sessions bind `read_file`, `write_file`, `list_dir`, and `run_command`. Tool file paths are resolved and validated inside the session `cwd`; `run_command` is permission-gated but runs an unsandboxed shell in that `cwd`. Reads and listings are reported as read tool calls; writes and commands ask for permission (`session/request_permission`) before running. `run_command` is non-interactive — the child's stdin is closed, so a command can never consume the ACP JSON-RPC stream — prefers the project `.venv` on `PATH` (so bare `python`/`pytest` use it instead of a Windows Store stub), and is cancellable: `session/cancel` kills the process tree and ends the turn.
+
+**MCP.** T3 Code's MCP servers (the stdio entries in `session/new.mcpServers`) are connected when the session starts, and every MCP tool is bound into the REPL as a Python function named `mcp_<server>_<tool>` — for example `mcp_t3_code_create_thread`. Calling one emits an ACP tool call carrying the original `server/tool` names, and its result is returned as plain text. Only the **stdio transport** is supported for now: HTTP/SSE/ACP MCP transports are skipped with a log line, and MCP prompts, resources, sampling and elicitation are not implemented. T3 integrations become available exactly as these tools (whatever T3 exposes over its `acp-mcp-bridge` is callable from the REPL).
+
+**Limitations.** Model *thoughts* stream per step, but the final answer and each REPL execution are still delivered once per step (there is no streaming of the final answer text or of tool output). Cancellation is cooperative between steps for non-streaming model calls; during a streamed call the next chunk aborts promptly, but the request itself cannot be interrupted mid-token. `session/resume` is supported so T3 can reopen a thread after a server restart — prior turns are persisted under `~/.harness/sessions` (or `HARNESS_SESSION_DIR`) — but `session/load` replay is not implemented. There are no image or audio prompts. MCP beyond stdio tools is not implemented (no prompts/resources/sampling, HTTP/SSE/ACP transports unsupported). `session/new` additional workspace roots and system prompts are not applied; initial model/max-steps config is honored.
+
+ACP sessions use the same `invoke` loop and hooks as the library; for finer control, keep calling `configure(...)` and `invoke(...)` from your own Python code.
+
 ## Quick start
 
 ```python
@@ -123,6 +184,7 @@ src/harness/
   protocol.py    # CodeOnly prompts / code extraction
   result.py      # InvokeResult / Trajectory
   hooks/         # observability & constraints
+  acp/           # ACP stdio server for T3 Code
   scope.py       # dynamic scoping
   config.py      # configure / ConfigOverride
 examples/

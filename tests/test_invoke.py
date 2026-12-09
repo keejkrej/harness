@@ -97,4 +97,4 @@ def test_history_variable():
 
 
 def test_version_export():
-    assert harness.__version__ == "0.2.0"
+    assert harness.__version__ == "0.3.0"

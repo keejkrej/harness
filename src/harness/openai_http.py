@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -72,3 +73,147 @@ def chat_complete(
     total = int(usage.get("total_tokens") or (prompt + completion))
     cost = float(usage.get("cost") or 0.0)
     return Completion(content=content, tokens=total, cost_usd=cost, raw=data)
+
+
+def _usage_numbers(usage: Any) -> tuple[int, float]:
+    if not isinstance(usage, dict):
+        return 0, 0.0
+    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    total = int(usage.get("total_tokens") or (prompt + completion))
+    cost = float(usage.get("cost") or 0.0)
+    return total, cost
+
+
+def _completion_from_json(
+    data: Any, emit: Callable[[str], None]
+) -> Completion:
+    """Build a completion from a non-streamed chat-completions body."""
+    if not isinstance(data, dict):
+        data = {}
+    choices = data.get("choices") or []
+    message = (choices[0].get("message") if choices else {}) or {}
+    content = message.get("content") or ""
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        emit(reasoning)
+    if isinstance(content, str) and content:
+        emit(content)
+    total, cost = _usage_numbers(data.get("usage"))
+    return Completion(
+        content=content if isinstance(content, str) else "",
+        tokens=total,
+        cost_usd=cost,
+        raw=data,
+    )
+
+
+def chat_stream(
+    *,
+    model: str,
+    messages: list[ChatMessage],
+    api_key: str,
+    on_chunk: Callable[[str], None],
+    base_url: str = "https://ai-gateway.vercel.sh/v1",
+    timeout: float = 300.0,
+    temperature: float = 0.2,
+    retries: int = 5,
+) -> Completion:
+    """Stream ``POST /chat/completions`` (``stream: true``, SSE) via httpx.
+
+    ``on_chunk`` receives content and reasoning deltas as they arrive. Retries
+    only happen before the first chunk; once output started, errors surface so
+    the caller never has to worry about duplicated text.
+    """
+    url = base_url.rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "temperature": temperature,
+        "stream": True,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+
+    emitted = False
+
+    def emit(text: str) -> None:
+        nonlocal emitted
+        if text:
+            emitted = True
+            on_chunk(text)
+
+    last_exc: BaseException | None = None
+    for attempt in range(retries):
+        parts: list[str] = []
+        usage: dict[str, Any] = {}
+        try:
+            with _client(timeout).stream(
+                "POST", url, headers=headers, json=payload
+            ) as response:
+                if response.status_code >= 400:
+                    # Read first so raise_for_status can include the body.
+                    response.read()
+                    response.raise_for_status()
+                content_type = str(response.headers.get("content-type", "")).lower()
+                if "text/event-stream" not in content_type:
+                    # Provider ignored ``stream: true`` and returned a normal
+                    # JSON completion; surface it as one chunk.
+                    body = response.read()
+                    try:
+                        parsed = json.loads(body or b"{}")
+                    except (json.JSONDecodeError, TypeError):
+                        parsed = {}
+                    return _completion_from_json(parsed, emit)
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:") :].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event.get("usage"), dict):
+                        usage = event["usage"]
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or delta.get(
+                        "reasoning"
+                    )
+                    if isinstance(reasoning, str) and reasoning:
+                        emit(reasoning)
+                    piece = delta.get("content")
+                    if isinstance(piece, str) and piece:
+                        parts.append(piece)
+                        emit(piece)
+        except httpx.HTTPStatusError as exc:
+            status = getattr(exc.response, "status_code", 0)
+            if (status >= 500 or status == 429) and not emitted and attempt < retries - 1:
+                last_exc = exc
+                time.sleep(0.5 * (2**attempt))
+                continue
+            raise
+        except (httpx.ConnectError, httpx.TransportError) as exc:
+            if emitted or attempt == retries - 1:
+                raise
+            last_exc = exc
+            time.sleep(0.5 * (2**attempt))
+            continue
+        total, cost = _usage_numbers(usage)
+        return Completion(
+            content="".join(parts),
+            tokens=total,
+            cost_usd=cost,
+            raw={"usage": usage, "streamed": True},
+        )
+
+    assert last_exc is not None
+    raise last_exc

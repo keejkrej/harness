@@ -18,3 +18,16 @@ def test_error_captured():
     r = repl.exec("raise ValueError('boom')")
     assert r.error is not None
     assert "boom" in str(r.error)
+
+def test_exec_with_timeout_bounds_the_caller():
+    import time
+
+    import pytest
+
+    from harness.repl import _exec_with_timeout
+
+    namespace: dict = {"__builtins__": __builtins__}
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _exec_with_timeout("import time; time.sleep(3)", namespace, 0.2)
+    assert time.monotonic() - start < 1.0

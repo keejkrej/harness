@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from typing import Any, Literal, overload
+from typing import Any, Callable, Literal, overload
 
 from harness.config import ConfigOverride, get_config, scoped_hooks
 from harness.hooks.base import (
@@ -14,6 +14,7 @@ from harness.hooks.base import (
     KIND_BEFORE_EXEC,
     KIND_BEFORE_INVOKE,
     KIND_BEFORE_LLM,
+    KIND_LLM_CHUNK,
     KIND_ON_ERROR,
     KIND_ON_RETURN,
     Event,
@@ -50,6 +51,24 @@ def _merge_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     merged = dict(current_scope())
     merged.update(inputs)
     return merged
+
+
+def _chunk_callback(
+    hooks: list[Hook], depth: int, step: int
+) -> Callable[[str], None]:
+    """Bridge model stream deltas into the hook chain (cancel can abort here)."""
+
+    def on_chunk(chunk: str) -> None:
+        if not chunk:
+            return
+        effect = chain(
+            hooks,
+            Event(kind=KIND_LLM_CHUNK, depth=depth, step=step, message=chunk),
+        )
+        if effect.abort:
+            raise effect.error or RuntimeError("invoke aborted by hook")
+
+    return on_chunk
 
 
 def _invoke_impl(
@@ -101,6 +120,11 @@ def _invoke_impl(
         ),
         ChatMessage(role="user", content=protocol.user_prompt(merged)),
     ]
+    # Only request token streaming when a hook actually consumes chunks (the ACP
+    # hook does); library users keep the plain non-streaming call.
+    wants_chunks = any(
+        getattr(hook, "wants_llm_chunks", False) for hook in hooks
+    )
 
     try:
         for step in range(1, config.max_steps + 1):
@@ -121,7 +145,11 @@ def _invoke_impl(
                     ChatMessage(role="user", content=effect.inject_user_message)
                 )
 
-            completion = complete_sync(config.model, messages)
+            on_chunk = None
+            if wants_chunks:
+                on_chunk = _chunk_callback(hooks, depth, step)
+
+            completion = complete_sync(config.model, messages, on_chunk=on_chunk)
             effect = chain(
                 hooks,
                 Event(

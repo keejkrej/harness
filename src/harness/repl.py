@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import io
+import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -107,13 +107,31 @@ class PythonREPL:
 def _exec_with_timeout(
     code: str, namespace: dict[str, Any], timeout: float
 ) -> tuple[Any, bool]:
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(_exec_with_return, code, namespace)
+    # A daemon thread (not ThreadPoolExecutor) so the *caller* is bounded: the
+    # timeout fires immediately instead of after the cell finishes joining.
+    # The cell itself cannot be killed; if it overruns it keeps running in the
+    # background (daemon, so it never blocks interpreter exit).
+    # Contextvars are copied so scoped hooks and the invoke ConfigOverride
+    # survive into nested ``invoke`` calls.
+    ctx = contextvars.copy_context()
+    box: dict[str, Any] = {}
+
+    def target() -> None:
         try:
-            return fut.result(timeout=timeout)
-        except FuturesTimeout as exc:
-            fut.cancel()
-            raise TimeoutError(f"REPL exec exceeded {timeout}s") from exc
+            box["value"] = _exec_with_return(code, namespace)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            box["error"] = exc
+
+    thread = threading.Thread(
+        target=ctx.run, args=(target,), name="harness-repl-cell", daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"REPL exec exceeded {timeout}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value", (None, False))
 
 
 def _exec_with_return(code: str, namespace: dict[str, Any]) -> tuple[Any, bool]:

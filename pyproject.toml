@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "harness"
-version = "0.2.1"
+version = "0.3.0"
 description = "JAZ-style invoke agent loop on Pydantic AI — harness as a language"
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,12 @@ keywords = ["agents", "llm", "pydantic-ai", "invoke", "jaz", "harness"]
 dependencies = [
   "pydantic-ai>=2.79.0",
   "pydantic>=2.0",
+  "agent-client-protocol>=1.1.0",
+  "mcp>=2.3.0",
 ]
+
+[project.scripts]
+harness-acp = "harness.acp:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]

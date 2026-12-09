@@ -37,6 +37,7 @@ class Hook(Protocol):
 KIND_BEFORE_INVOKE = "before_invoke"
 KIND_AFTER_INVOKE = "after_invoke"
 KIND_BEFORE_LLM = "before_llm"
+KIND_LLM_CHUNK = "llm_chunk"
 KIND_AFTER_LLM = "after_llm"
 KIND_BEFORE_EXEC = "before_exec"
 KIND_AFTER_EXEC = "after_exec"
