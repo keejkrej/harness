@@ -1212,6 +1212,68 @@ def test_initialize_advertises_resume(make_client):
     assert capabilities["sessionCapabilities"].get("resume") is not None
 
 
+def test_prompt_image_block_flows_to_invoke_and_capabilities(make_client, tmp_path):
+    import base64
+
+    from acp.schema import ImageContentBlock
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmM"
+        "IQAAAABJRU5ErkJggg=="
+    )
+    log_dir = tmp_path / "logs"
+    client = make_client(
+        script=["return 1"], extra_env={"HARNESS_LOG_DIR": str(log_dir)}
+    )
+
+    init = client.request(
+        "initialize",
+        {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {}},
+            "clientInfo": {"name": "pytest", "title": "pytest", "version": "0"},
+        },
+    )
+    assert init["agentCapabilities"]["promptCapabilities"]["image"] is True
+
+    # A real pydantic ACP image block, serialized to its wire form.
+    image_block = ImageContentBlock(
+        data=base64.b64encode(png_bytes).decode("ascii"), mime_type="image/png"
+    ).model_dump(by_alias=True, mode="json", exclude_none=True)
+
+    session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    result = client.request(
+        "session/prompt",
+        {
+            "sessionId": session["sessionId"],
+            "prompt": [{"type": "text", "text": "describe"}, image_block],
+        },
+    )
+    assert result["stopReason"] == "end_turn"
+
+    files = list(log_dir.glob("acp-*.jsonl"))
+    assert len(files) == 1, files
+    records = [
+        json.loads(line)
+        for line in files[0].read_text(encoding="utf-8").splitlines()
+    ]
+    prompt_record = next(record for record in records if record["event"] == "prompt")
+    assert prompt_record["images"] == [
+        {"mime_type": "image/png", "bytes": len(png_bytes)}
+    ]
+
+    request = next(record for record in records if record["event"] == "llm_request")
+    assert [message["role"] for message in request["messages"]][:2] == [
+        "system",
+        "user",
+    ]
+    # The ImagePart reached invoke and was attached to the first user message.
+    assert request["messages"][1]["images"] == [
+        {"mime_type": "image/png", "bytes": len(png_bytes)}
+    ]
+
+
+
 def test_resume_existing_session_returns_config_options(make_client, tmp_path):
     client = make_client(script=["return 1", "return 2"])
     session = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})

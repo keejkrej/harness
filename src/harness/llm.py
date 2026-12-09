@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import concurrent.futures
+import mimetypes
+import os
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -19,9 +24,117 @@ from pydantic_ai.models import Model, ModelRequestParameters, infer_model
 
 
 @dataclass
+class ImagePart:
+    """One image attached to a chat message (raw bytes, never a URL)."""
+
+    data: bytes
+    mime_type: str = "image/png"
+    name: str | None = None
+
+    @property
+    def data_url(self) -> str:
+        encoded = base64.b64encode(self.data).decode("ascii")
+        return f"data:{self.mime_type};base64,{encoded}"
+
+
+_IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".heic": "image/heic",
+}
+
+#: Hard cap on a single attached image. Anything larger is dropped (never read
+#: into memory past this, never re-encoded into a request).
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+#: Magic-byte prefixes for the formats we accept; extension is never trusted.
+_IMAGE_MAGIC: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+
+def sniff_image_mime(data: bytes) -> str | None:
+    """Return the image MIME type implied by magic bytes, or ``None``."""
+    for prefix, mime in _IMAGE_MAGIC:
+        if data.startswith(prefix):
+            return mime
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def guess_image_mime(path: str) -> str:
+    """Best-effort MIME type for an image path (extension first, then mimetypes)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _IMAGE_MIME_BY_EXT:
+        return _IMAGE_MIME_BY_EXT[ext]
+    guessed, _ = mimetypes.guess_type(path)
+    if guessed and guessed.startswith("image/"):
+        return guessed
+    return "image/png"
+
+
+def image_from_path(path: str, mime_type: str | None = None) -> ImagePart:
+    """Read an image file from disk into an :class:`ImagePart`."""
+    size = os.path.getsize(path)
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError(f"image is too large: {size} bytes > {MAX_IMAGE_BYTES}")
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image is too large: {len(data)} bytes > {MAX_IMAGE_BYTES}")
+    return ImagePart(
+        data=data,
+        mime_type=mime_type or guess_image_mime(path),
+        name=os.path.basename(path),
+    )
+
+
+def image_from_base64(
+    data: str, mime_type: str = "image/png", name: str | None = None
+) -> ImagePart:
+    """Decode a base64 payload (ACP ``image`` blocks) into an :class:`ImagePart`.
+
+    Raises ``ValueError`` for a malformed data URI, non-image or oversized
+    payloads, or strict base64 failures, so a caller can drop the image instead
+    of sending garbage.
+    """
+    if data.startswith("data:"):
+        _, sep, payload = data.partition(",")
+        if not sep:
+            raise ValueError("data URI has no comma-separated payload")
+    else:
+        payload = data
+    # Base64 payloads are often wrapped across lines; drop whitespace so
+    # ``validate=True`` doesn't reject a merely-formatted payload.
+    payload = "".join(payload.split())
+    if not payload:
+        raise ValueError("empty base64 image payload")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"invalid base64 image payload: {exc}") from exc
+    if not mime_type or not mime_type.strip().lower().startswith("image/"):
+        raise ValueError(f"unsupported image mime type: {mime_type!r}")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError(f"image is too large: {len(raw)} bytes > {MAX_IMAGE_BYTES}")
+    return ImagePart(data=raw, mime_type=mime_type, name=name)
+
+
+@dataclass
 class ChatMessage:
     role: str
     content: str
+    images: list[ImagePart] = field(default_factory=list)
 
 
 @dataclass
@@ -172,12 +285,29 @@ def _to_model_messages(messages: list[ChatMessage]) -> list[ModelMessage]:
         if msg.role == "system":
             out.append(ModelRequest(parts=[SystemPromptPart(content=msg.content)]))
         elif msg.role == "user":
-            out.append(ModelRequest(parts=[UserPromptPart(content=msg.content)]))
+            out.append(ModelRequest(parts=[UserPromptPart(content=_user_content(msg))]))
         elif msg.role == "assistant":
             out.append(ModelResponse(parts=[TextPart(content=msg.content)]))
         else:
             raise ValueError(f"unknown role: {msg.role}")
     return out
+
+
+def _user_content(msg: ChatMessage) -> Any:
+    """User prompt content: plain text, or text + ``BinaryContent`` images.
+
+    ``pydantic-ai`` is a hard dependency and ``BinaryContent`` is a stable
+    top-level export, so it is imported eagerly: an image must never be
+    silently dropped.
+    """
+    if not msg.images:
+        return msg.content
+    parts: list[Any] = []
+    if msg.content:
+        parts.append(msg.content)
+    for image in msg.images:
+        parts.append(BinaryContent(data=image.data, media_type=image.mime_type))
+    return parts
 
 
 def _response_text(response: ModelResponse) -> str:

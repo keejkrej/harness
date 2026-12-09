@@ -47,12 +47,14 @@ from harness.acp.session import (
     MODEL_CONFIG_ID,
     SESSION_DIR_ENV,
     AcpProtocol,
+    ImageExtraction,
     Session,
     SessionHistoryStore,
     apply_initial_config_options,
     build_config_options,
     build_task,
     describe_blocks,
+    extract_images_detailed,
     load_model_catalog,
     new_session_id,
     parse_exec_timeout,
@@ -189,7 +191,7 @@ class AcpAgent(Agent):
                 # semantics and our history only stores user + final answer.
                 load_session=False,
                 prompt_capabilities=PromptCapabilities(
-                    image=False,
+                    image=True,
                     audio=False,
                     embedded_context=True,
                 ),
@@ -487,12 +489,30 @@ class AcpAgent(Agent):
         if session is None:
             raise RequestError.resource_not_found(session_id)
 
-        task_text = build_task(prompt)
+        # Pulling images off disk / decoding base64 is blocking I/O; keep it off
+        # the event loop so a large attachment can't stall the ACP connection.
+        # A malformed prompt must degrade to "no images", never fail the turn.
+        try:
+            extraction = await asyncio.to_thread(
+                extract_images_detailed, prompt, session.cwd
+            )
+        except Exception:  # noqa: BLE001 - extraction must never break a prompt
+            log.warning("image extraction failed; continuing without images",
+                        exc_info=True)
+            extraction = ImageExtraction()
+        task_text = build_task(prompt, extraction)
+        images = extraction.images
         if session.trace is not None:
             session.trace.write(
                 "prompt",
                 task=task_text,
                 blocks=describe_blocks(prompt),
+                images=[
+                    {"mime_type": image.mime_type, "bytes": len(image.data)}
+                    for image in images
+                ],
+                images_skipped=extraction.skipped_count,
+                images_dropped=extraction.drop_reasons,
                 history_turns=len(session.history),
                 model=session.model_spec,
                 max_steps=session.max_steps,
@@ -502,9 +522,14 @@ class AcpAgent(Agent):
             # queued must not leak into it, and a cancel for *this* turn still
             # works because emitter/hooks/MCP bind to the event below.
             session.cancel_event = threading.Event()
-            return await self._run_prompt(session, task_text)
+            return await self._run_prompt(session, task_text, images)
 
-    async def _run_prompt(self, session: Session, task_text: str) -> PromptResponse:
+    async def _run_prompt(
+        self,
+        session: Session,
+        task_text: str,
+        images: list[Any] | None = None,
+    ) -> PromptResponse:
         assert self._conn is not None, "ACP connection is not initialized"
         assert self._loop is not None, "event loop is not available"
 
@@ -571,7 +596,7 @@ class AcpAgent(Agent):
                 else [cancel_hook, update_hook]
             )
             with scope(**tool_inputs), override, push_scoped_hooks(*hooks):
-                return invoke(return_result=True, **inputs)
+                return invoke(return_result=True, images=images, **inputs)
 
         try:
             result = await asyncio.to_thread(run_invoke)

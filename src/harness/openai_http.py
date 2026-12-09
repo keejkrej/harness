@@ -25,6 +25,18 @@ def _client(timeout: float) -> httpx.Client:
     return _CLIENT
 
 
+def _message_payload(message: ChatMessage) -> dict[str, Any]:
+    """Chat-completions message body; images become ``image_url`` parts."""
+    if not message.images:
+        return {"role": message.role, "content": message.content}
+    parts: list[dict[str, Any]] = []
+    if message.content:
+        parts.append({"type": "text", "text": message.content})
+    for image in message.images:
+        parts.append({"type": "image_url", "image_url": {"url": image.data_url}})
+    return {"role": message.role, "content": parts}
+
+
 def chat_complete(
     *,
     model: str,
@@ -38,7 +50,7 @@ def chat_complete(
     url = base_url.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "messages": [_message_payload(m) for m in messages],
         "temperature": temperature,
     }
     headers = {
@@ -139,7 +151,7 @@ def chat_stream(
     url = base_url.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "messages": [_message_payload(m) for m in messages],
         "temperature": temperature,
         "stream": True,
     }

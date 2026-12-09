@@ -34,11 +34,21 @@ MAX_RECORD_CHARS = 200_000
 REDACTED = "[REDACTED]"
 
 _SECRET_ENV_VARS = ("AI_GATEWAY_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+# Applied to record *strings before* serialization, so ``json.dumps`` escapes the
+# replacement. Here it is safe to stop a match at a real quote/brace because we
+# are looking at the raw Python string, not JSON-encoded text.
 _SECRET_PATTERNS = (
     # Authorization headers inside transcript/tool payloads.
     re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s\"',}]+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}"),
     # OpenAI/Anthropic-style keys.
+    re.compile(r"sk-[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"sk-ant-[A-Za-z0-9_\-]{12,}"),
+)
+# Post-serialization safety net: only patterns that cannot consume a backslash or
+# quote, so redacting the already-escaped JSON text can never corrupt it.
+_SAFE_SECRET_PATTERNS = (
+    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}"),
     re.compile(r"sk-[A-Za-z0-9_\-]{12,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_\-]{12,}"),
 )
@@ -83,6 +93,57 @@ def _redact(text: str, secrets: tuple[str, ...]) -> str:
         if secret:
             text = text.replace(secret, REDACTED)
     for pattern in _SECRET_PATTERNS:
+        if pattern.groups:
+            text = pattern.sub(lambda m: m.group(1) + REDACTED, text)
+        else:
+            text = pattern.sub(REDACTED, text)
+    return text
+
+
+_MAX_REDACT_DEPTH = 200
+
+
+def _redact_deep(value: Any, secrets: tuple[str, ...], _depth: int = 0) -> Any:
+    """Redact every string inside a record *before* serialization.
+
+    Running redaction on raw Python strings means ``json.dumps`` escapes the
+    replacement itself, so a token next to a quote or backslash can never leave
+    broken JSON behind. A depth cap keeps a pathological/cyclic structure from
+    behaving worse than the plain ``json.dumps`` path it replaces.
+    """
+    if _depth > _MAX_REDACT_DEPTH:
+        # Fail closed: never serialize an unredacted subtree. Replacing it with
+        # the redaction marker keeps the JSON valid and guarantees no secret
+        # below the cap can leak through.
+        return REDACTED
+    if isinstance(value, str):
+        return _redact(value, secrets)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, list | tuple):
+        return [_redact_deep(item, secrets, _depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_redact(key, secrets) if isinstance(key, str) else key): _redact_deep(
+                item, secrets, _depth + 1
+            )
+            for key, item in value.items()
+        }
+    # Non-JSON objects: normalize (model_dump/to_dict/repr) and recurse so their
+    # nested strings are redacted too, instead of being escaped untouched.
+    return _redact_deep(_json_default(value), secrets, _depth + 1)
+
+
+def _redact_post(text: str, secrets: tuple[str, ...]) -> str:
+    """Safety net over already-serialized JSON.
+
+    Only literal secret replacement and quote/backslash-free patterns run here;
+    anything that could consume an escape sequence is applied pre-serialization.
+    """
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, REDACTED)
+    for pattern in _SAFE_SECRET_PATTERNS:
         if pattern.groups:
             text = pattern.sub(lambda m: m.group(1) + REDACTED, text)
         else:
@@ -188,6 +249,9 @@ class SessionTrace:
 
     # -- internals ----------------------------------------------------------
     def _serialize(self, record: dict[str, Any]) -> str:
+        # Redact raw strings first so json.dumps escapes the replacements; a
+        # token adjacent to a quote/backslash can then never break the JSON.
+        record = _redact_deep(record, self._secrets)
         text = json.dumps(record, ensure_ascii=False, default=_json_default)
         if len(text) > MAX_RECORD_CHARS:
             record = _cap_values(record, MAX_RECORD_CHARS // 8)
@@ -206,7 +270,7 @@ class SessionTrace:
                 },
                 ensure_ascii=False,
             )
-        return _redact(text, self._secrets)
+        return _redact_post(text, self._secrets)
 
 
 # ---------------------------------------------------------------------------
