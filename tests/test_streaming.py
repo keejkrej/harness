@@ -60,9 +60,21 @@ class _FakeStream:
         return False
 
 
+class _FakePostResponse:
+    def __init__(self, data: dict) -> None:
+        self._data = data
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._data
+
+
 class _FakeClient:
-    def __init__(self, response: _FakeResponse) -> None:
+    def __init__(self, response: _FakeResponse, post_body: dict | None = None) -> None:
         self.response = response
+        self.post_body = post_body or {}
         self.seen: dict = {}
 
     def stream(self, method, url, headers=None, json=None):  # noqa: A002
@@ -70,6 +82,11 @@ class _FakeClient:
         self.seen["url"] = url
         self.seen["payload"] = json
         return _FakeStream(self.response, self.seen)
+
+    def post(self, url, headers=None, json=None):  # noqa: A002
+        self.seen["url"] = url
+        self.seen["payload"] = json
+        return _FakePostResponse(self.post_body)
 
 
 def test_chat_stream_parses_sse_deltas_and_usage(monkeypatch):
@@ -293,3 +310,74 @@ def test_scripted_model_stream_flag():
     )
     assert "".join(loud_chunks) == "return 1"
     assert completion.content == "return 1"
+
+# ---------------------------------------------------------------------------
+# Reasoning-only (empty content) fallbacks
+# ---------------------------------------------------------------------------
+def test_chat_complete_uses_reasoning_when_content_empty(monkeypatch):
+    import harness.openai_http as http
+
+    body = {
+        "choices": [{"message": {"content": "", "reasoning_content": "return 3"}}],
+        "usage": {"total_tokens": 4},
+    }
+    fake = _FakeClient(_FakeResponse([]), post_body=body)
+    monkeypatch.setattr(http, "_client", lambda timeout: fake)
+
+    completion = http.chat_complete(
+        model="m", messages=[ChatMessage(role="user", content="hi")], api_key="k"
+    )
+    assert completion.content == "return 3"
+    assert completion.tokens == 4
+
+
+def test_chat_stream_uses_reasoning_when_content_empty(monkeypatch):
+    import harness.openai_http as http
+
+    lines = [
+        'data: {"choices":[{"delta":{"reasoning_content":"return 8"}}]}',
+        "data: [DONE]",
+    ]
+    fake = _FakeClient(_FakeResponse(lines))
+    monkeypatch.setattr(http, "_client", lambda timeout: fake)
+
+    chunks: list[str] = []
+    completion = http.chat_stream(
+        model="m",
+        messages=[ChatMessage(role="user", content="hi")],
+        api_key="k",
+        on_chunk=chunks.append,
+    )
+    assert chunks == ["return 8"]
+    assert completion.content == "return 8"
+    assert completion.raw["reasoning"] == "return 8"
+    assert completion.raw["events"]
+
+
+class _FlakyCompleter:
+    """Completer whose replies are scripted per call (empty first, etc.)."""
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = list(replies)
+        self.calls = 0
+
+    def complete_sync(self, messages) -> Completion:
+        self.calls += 1
+        index = min(self.calls - 1, len(self.replies) - 1)
+        return Completion(content=self.replies[index])
+
+
+def test_invoke_retries_once_on_empty_response():
+    model = _FlakyCompleter(["", "return 3"])
+    configure(model=model, max_steps=3)
+    assert invoke(task="retry") == 3
+    assert model.calls == 2
+
+
+def test_invoke_raises_after_two_empty_responses():
+    model = _FlakyCompleter([""])
+    configure(model=model, max_steps=3)
+    with pytest.raises(ValueError, match="empty model response"):
+        invoke(task="still empty")
+    assert model.calls == 2
+

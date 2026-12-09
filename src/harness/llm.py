@@ -181,12 +181,22 @@ def _to_model_messages(messages: list[ChatMessage]) -> list[ModelMessage]:
 
 
 def _response_text(response: ModelResponse) -> str:
-    chunks: list[str] = []
+    """Text parts first; only fall back to thinking parts when text is empty."""
+    text_chunks: list[str] = []
+    thinking_chunks: list[str] = []
     for part in response.parts:
-        text = getattr(part, "content", None)
-        if isinstance(text, str):
-            chunks.append(text)
-    return "".join(chunks)
+        content = getattr(part, "content", None)
+        if not isinstance(content, str):
+            continue
+        kind = getattr(part, "part_kind", "")
+        if kind == "thinking":
+            thinking_chunks.append(content)
+        else:
+            text_chunks.append(content)
+    text = "".join(text_chunks)
+    if text.strip():
+        return text
+    return "".join(thinking_chunks)
 
 
 def _stream_event_text(event: Any) -> str:

@@ -100,6 +100,7 @@ class AcpProtocol(CodeOnlyProtocol):
     """Code-only protocol with an ACP/T3 Code preamble and MCP tool hints."""
 
     mcp_tools: tuple[str, ...] = ()
+    shell: str = "the system shell"
 
     def system_prompt(self, *, recursion_enabled: bool) -> str:
         base = super().system_prompt(recursion_enabled=recursion_enabled)
@@ -110,9 +111,14 @@ class AcpProtocol(CodeOnlyProtocol):
             "- Use read_file / write_file / list_dir / run_command for workspace work",
             "  instead of open(), pathlib or subprocess directly, so the client sees and",
             "  approves each action.",
+            f"- run_command executes in {self.shell}; prefer POSIX commands (ls, cat,",
+            "  grep, find) over cmd.exe-specific ones.",
             "- Attached resources in the task text are context, not user prose.",
-            "- Do not print() tool results or intermediate values: the client already",
-            "  shows tool calls and command output. Keep the returned answer concise.",
+            "- Put the Python you want to run in the response content itself, not only in",
+            "  hidden reasoning — the harness executes the response text.",
+            "- Do not print() tool results or intermediate values, and keep tool output",
+            "  out of chat: the client already shows each tool card and command output.",
+            "  Keep the returned answer concise.",
         ]
         if self.mcp_tools:
             names = ", ".join(sorted(self.mcp_tools)[:40])
@@ -240,6 +246,7 @@ class Session:
     cached_model: Any = field(default=None, repr=False)
     cached_model_spec: str | None = field(default=None, repr=False)
     mcp: Any = field(default=None, repr=False)
+    trace: Any = field(default=None, repr=False)
 
     def model(self) -> Any:
         """Resolve the session model, caching it per session (never across sessions).
@@ -387,6 +394,27 @@ def _describe_embedded_resource(block: Any) -> str:
     if _field(resource, "blob") is not None:
         return f"{header}\n(binary blob content is not supported and was omitted)"
     return header
+
+
+def describe_blocks(prompt: list[Any]) -> list[dict[str, Any]]:
+    """Compact description of prompt content blocks (for the trace)."""
+    described: list[dict[str, Any]] = []
+    for block in prompt or []:
+        kind = _block_type(block) or "unknown"
+        entry: dict[str, Any] = {"type": kind}
+        if kind in {None, "text"}:
+            text = _field(block, "text")
+            if isinstance(text, str):
+                entry["chars"] = len(text)
+        elif kind == "resource_link":
+            uri = str(_field(block, "uri", default="") or "")
+            entry["path"] = file_uri_to_path(uri) or uri
+            entry["name"] = _field(block, "name")
+        elif kind == "resource":
+            resource = _field(block, "resource")
+            entry["path"] = str(_field(resource, "uri", default="") or "")
+        described.append(entry)
+    return described
 
 
 def build_task(prompt: list[Any]) -> str:

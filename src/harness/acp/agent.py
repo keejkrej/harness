@@ -52,13 +52,15 @@ from harness.acp.session import (
     apply_initial_config_options,
     build_config_options,
     build_task,
+    describe_blocks,
     load_model_catalog,
     new_session_id,
     parse_exec_timeout,
     parse_max_steps,
     parse_recursion,
 )
-from harness.acp.tools import Toolbox
+from harness.acp.tools import Toolbox, find_shell
+from harness.acp.trace import LOG_DIR_ENV, SessionTrace, TraceHook
 from harness.config import ConfigOverride, configure, push_scoped_hooks
 from harness.invoke import invoke
 from harness.scope import scope
@@ -148,6 +150,9 @@ class AcpAgent(Agent):
         # Prior turns survive a process restart so ``session/resume`` can
         # rehydrate the conversation in T3.
         self._history_store = SessionHistoryStore(environ.get(SESSION_DIR_ENV))
+        self._log_dir = environ.get(LOG_DIR_ENV)
+        # One shell choice for the process (Git Bash / PowerShell / cmd / sh).
+        self._shell = find_shell(environ)
 
         # ``invoke`` needs a process-wide base config even though every prompt
         # passes a ConfigOverride with the session model.
@@ -328,6 +333,7 @@ class AcpAgent(Agent):
         apply_initial_config_options(session, config_options)
 
         specs, skipped = normalize_servers(mcp_servers)
+        session.trace = self._start_trace(session, specs, skipped)
         if skipped:
             log.info(
                 "skipping unsupported MCP servers: %s (stdio transport only)",
@@ -352,12 +358,56 @@ class AcpAgent(Agent):
                     )
                 session.mcp = None
                 self._sessions.pop(session.session_id, None)
+                if session.trace is not None:
+                    session.trace.write("error", error_type="McpStartError")
+                    session.trace.close()
+                    session.trace = None
                 raise
             tools = manager.describe()
             if tools:
                 log.info("bound %d MCP tool(s): %s", len(tools), ", ".join(tools))
 
         return session
+
+    def _start_trace(
+        self,
+        session: Session,
+        specs: list[Any],
+        skipped: list[str],
+    ) -> SessionTrace | None:
+        """Create the per-session JSONL trace and log its path."""
+        try:
+            trace = SessionTrace(session.session_id, log_dir=self._log_dir)
+        except Exception:  # noqa: BLE001 - tracing must never block a session
+            log.warning("could not create session trace", exc_info=True)
+            return None
+        trace.write(
+            "session_new",
+            cwd=session.cwd,
+            model=session.model_spec,
+            catalog=list(session.catalog),
+            max_steps=session.max_steps,
+            recursion=session.recursion_enabled,
+            exec_timeout=session.exec_timeout,
+            client_fs={
+                "read": session.client_reads_files,
+                "write": session.client_writes_files,
+            },
+            shell=self._shell.label,
+            # Names/commands/args only: MCP env values are credentials.
+            mcp_servers=[
+                {
+                    "name": spec.name,
+                    "command": spec.command,
+                    "args": list(spec.args),
+                    "env_keys": sorted(spec.env),
+                }
+                for spec in specs
+            ],
+            mcp_skipped=skipped,
+        )
+        log.info("session trace: %s", trace.path)
+        return trace
 
     async def close_session(self, session_id: str, **kwargs: Any) -> None:
         session = self._sessions.pop(session_id, None)
@@ -367,6 +417,9 @@ class AcpAgent(Agent):
                 # Joins the MCP thread (contexts close in their owning task).
                 await asyncio.to_thread(session.mcp.close)
                 session.mcp = None
+            if session.trace is not None:
+                session.trace.write("session_close")
+                session.trace.close()
             log.info("closed session %s", session_id)
         return None
 
@@ -419,6 +472,8 @@ class AcpAgent(Agent):
         session = self._sessions.get(session_id)
         if session is not None:
             session.cancel_event.set()
+            if session.trace is not None:
+                session.trace.write("cancel", reason="client requested")
             log.info("cancel requested for session %s", session_id)
 
     # -- protocol: prompt ---------------------------------------------------
@@ -433,6 +488,15 @@ class AcpAgent(Agent):
             raise RequestError.resource_not_found(session_id)
 
         task_text = build_task(prompt)
+        if session.trace is not None:
+            session.trace.write(
+                "prompt",
+                task=task_text,
+                blocks=describe_blocks(prompt),
+                history_turns=len(session.history),
+                model=session.model_spec,
+                max_steps=session.max_steps,
+            )
         async with session.lock:
             # Fresh event per turn: a cancel that arrived while this prompt was
             # queued must not leak into it, and a cancel for *this* turn still
@@ -450,9 +514,10 @@ class AcpAgent(Agent):
             session.session_id,
             cancel_event=session.cancel_event,
         )
-        toolbox = Toolbox(session, emitter)
+        toolbox = Toolbox(session, emitter, shell=self._shell)
         update_hook = AcpUpdateHook(emitter)
         cancel_hook = CancelHook(session.cancel_event)
+        trace_hook = TraceHook(session.trace, model=session.model_spec) if session.trace else None
 
         # Tools available to this turn. Scoped so recursive ``invoke`` calls
         # inherit them (they rebuild inputs from the scope, not the caller).
@@ -469,7 +534,10 @@ class AcpAgent(Agent):
 
         mcp_names: list[str] = []
         if session.mcp is not None:
-            for name, fn in session.mcp.bind(emitter, session.cancel_event).items():
+            bound = session.mcp.bind(
+                emitter, session.cancel_event, trace=session.trace
+            )
+            for name, fn in bound.items():
                 if name in tool_inputs:
                     # Built-ins win; never silently shadow read_file & friends.
                     log.warning(
@@ -483,7 +551,9 @@ class AcpAgent(Agent):
 
         override = ConfigOverride(
             model=session.model(),
-            protocol=AcpProtocol(mcp_tools=tuple(mcp_names)),
+            protocol=AcpProtocol(
+                mcp_tools=tuple(mcp_names), shell=self._shell.label
+            ),
             max_steps=session.max_steps,
             recursion_enabled=session.recursion_enabled,
             exec_timeout=session.exec_timeout,
@@ -495,15 +565,20 @@ class AcpAgent(Agent):
             # and the workspace tools. The override is entered as a context
             # manager for the same reason. cancel_hook comes first so a
             # cancelled turn suppresses the traceback update from update_hook.
-            with scope(**tool_inputs), override, push_scoped_hooks(
-                cancel_hook, update_hook
-            ):
+            hooks = (
+                [trace_hook, cancel_hook, update_hook]
+                if trace_hook is not None
+                else [cancel_hook, update_hook]
+            )
+            with scope(**tool_inputs), override, push_scoped_hooks(*hooks):
                 return invoke(return_result=True, **inputs)
 
         try:
             result = await asyncio.to_thread(run_invoke)
         except InvokeCancelled:
             log.info("prompt cancelled for session %s", session.session_id)
+            if session.trace is not None:
+                session.trace.write("final", stop_reason="cancelled")
             return PromptResponse(stop_reason="cancelled")
         except RuntimeError as exc:
             if "exceeded max_steps" in str(exc):
@@ -512,6 +587,10 @@ class AcpAgent(Agent):
                     f"Reached the {session.max_steps}-step limit before the task "
                     "returned a value.",
                 )
+                if session.trace is not None:
+                    session.trace.write(
+                        "final", stop_reason="max_turn_requests", error=str(exc)
+                    )
                 return PromptResponse(stop_reason="max_turn_requests")
             await self._report_error(session.session_id, exc)
             return PromptResponse(stop_reason="end_turn")
@@ -526,6 +605,16 @@ class AcpAgent(Agent):
         session.history.append({"user": task_text, "assistant": final_text})
         del session.history[:-HISTORY_MAX_TURNS]
         self._history_store.save(session.session_id, session.history)
+        if session.trace is not None:
+            trajectory = result.trajectory
+            session.trace.write(
+                "final",
+                stop_reason="end_turn",
+                value=final_text,
+                tokens=trajectory.total_tokens,
+                cost_usd=trajectory.total_cost_usd,
+                trajectory=trajectory.to_dict(),
+            )
         return PromptResponse(stop_reason="end_turn")
 
     # -- helpers ------------------------------------------------------------
@@ -541,13 +630,22 @@ class AcpAgent(Agent):
             log.warning("failed to send ACP message", exc_info=True)
 
     async def _report_error(self, session_id: str, exc: BaseException) -> None:
-        log.error(
-            "harness prompt failed: %s",
-            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        formatted = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
         )
+        log.error("harness prompt failed: %s", formatted)
+        session = self._sessions.get(session_id)
+        if session is not None and session.trace is not None:
+            session.trace.write(
+                "error",
+                error_type=type(exc).__name__,
+                message=str(exc),
+                traceback=formatted,
+            )
+            session.trace.write("final", stop_reason="end_turn", error=str(exc))
         detail = f"{type(exc).__name__}: {exc}"
-        if len(detail) > 4000:
-            detail = detail[:4000] + "… [truncated]"
+        if len(detail) > MAX_FINAL_CHARS:
+            detail = detail[:MAX_FINAL_CHARS] + "… [truncated]"
         await self._send_text(session_id, f"**Harness error:** {detail}")
 
     # -- protocol: extensions ----------------------------------------------

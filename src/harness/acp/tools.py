@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +35,13 @@ from harness.acp.emitter import SessionEmitter
 from harness.acp.errors import InvokeCancelled
 from harness.acp.session import Session
 
-MAX_TOOL_TEXT = 20_000
+MAX_TOOL_TEXT = 4_000
+PREVIEW_CHARS = 500
+COMMAND_OUTPUT_PREVIEW = 2_000
 COMMAND_POLL_INTERVAL = 0.1
 KILL_WAIT = 1.0
 TASKKILL_TIMEOUT = 2.0
+SHELL_ENV = "HARNESS_SHELL"
 
 ALLOW_ONCE = PermissionOption(option_id="allow_once", name="Allow once", kind="allow_once")
 REJECT = PermissionOption(option_id="reject", name="Reject", kind="reject_once")
@@ -46,6 +52,73 @@ def venv_bin_dir(base: Path) -> Path | None:
     """The project virtualenv's bin/Scripts directory, if present."""
     scripts = base / ".venv" / ("Scripts" if os.name == "nt" else "bin")
     return scripts if scripts.is_dir() else None
+
+
+@dataclass(frozen=True)
+class Shell:
+    """A shell prefix such that ``argv = prefix + [command]`` runs a command."""
+
+    argv: tuple[str, ...]
+    label: str
+
+
+_GIT_BASH_CANDIDATES = (
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files\Git\usr\bin\bash.exe",
+)
+
+
+def _shell_from_override(name: str) -> Shell:
+    """Resolve ``HARNESS_SHELL`` (name or absolute executable)."""
+    lowered = name.strip().lower()
+    base = os.path.basename(lowered)
+    if base in {"bash", "sh", "zsh", "dash"}:
+        exe = shutil.which(base) or (name if os.path.isabs(name) else base)
+        return Shell((exe, "-c"), os.path.basename(exe))
+    if base in {"pwsh", "pwsh.exe"}:
+        exe = shutil.which("pwsh") or name
+        return Shell((exe, "-NoProfile", "-NonInteractive", "-Command"), "PowerShell 7")
+    if base in {"powershell", "powershell.exe"}:
+        exe = shutil.which("powershell") or name
+        return Shell((exe, "-NoProfile", "-NonInteractive", "-Command"), "PowerShell")
+    if base in {"cmd", "cmd.exe"}:
+        exe = name if os.path.isabs(name) else os.environ.get("COMSPEC", "cmd.exe")
+        return Shell((exe, "/d", "/s", "/c"), "cmd")
+    # Absolute or unknown executable: assume a POSIX-style ``-c`` shell.
+    return Shell((name, "-c"), name)
+
+
+def find_shell(env: Mapping[str, str] | None = None) -> Shell:
+    """Pick a shell for ``run_command`` (POSIX commands must work on Windows).
+
+    ``HARNESS_SHELL`` overrides. On Windows the order is Git Bash, then
+    PowerShell, then ``cmd``; on POSIX, ``bash`` then ``/bin/sh``.
+    """
+    environ: Mapping[str, str] = os.environ if env is None else env
+    override = (environ.get(SHELL_ENV) or "").strip()
+    if override:
+        return _shell_from_override(override)
+
+    if os.name == "nt":
+        for candidate in _GIT_BASH_CANDIDATES:
+            if Path(candidate).is_file():
+                return Shell((candidate, "-c"), "Git Bash")
+        bash = shutil.which("bash")
+        if bash:
+            return Shell((bash, "-c"), "Git Bash")
+        for exe, label in (("pwsh", "PowerShell 7"), ("powershell", "PowerShell")):
+            found = shutil.which(exe)
+            if found:
+                return Shell(
+                    (found, "-NoProfile", "-NonInteractive", "-Command"), label
+                )
+        comspec = environ.get("COMSPEC") or "cmd.exe"
+        return Shell((comspec, "/d", "/s", "/c"), "cmd")
+
+    bash = shutil.which("bash")
+    if bash:
+        return Shell((bash, "-c"), "bash")
+    return Shell(("/bin/sh", "-c"), "sh")
 
 
 def child_env(base: Path) -> dict[str, str]:
@@ -122,10 +195,56 @@ def _outcome_parts(response: Any) -> tuple[str | None, str | None]:
 class Toolbox:
     """Workspace-scoped tools bound to one ACP session."""
 
-    def __init__(self, session: Session, emitter: SessionEmitter) -> None:
+    def __init__(
+        self,
+        session: Session,
+        emitter: SessionEmitter,
+        *,
+        shell: Shell | None = None,
+    ) -> None:
         self._session = session
         self._emitter = emitter
         self._cwd = Path(session.cwd).resolve()
+        self._shell = shell or find_shell()
+
+    @property
+    def shell(self) -> Shell:
+        return self._shell
+
+    # -- tracing ------------------------------------------------------------
+    def _trace(self, kind: str, **fields: Any) -> None:
+        trace = getattr(self._session, "trace", None)
+        if trace is not None:
+            trace.write(kind, **fields)
+
+    @contextlib.contextmanager
+    def _tool_span(self, name: str, args: dict[str, Any]):
+        """Record a ``tool`` trace entry with duration and result/error."""
+        started = time.monotonic()
+        span: dict[str, Any] = {}
+
+        def duration() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        try:
+            yield span
+        except BaseException as exc:
+            self._trace(
+                "tool",
+                tool=name,
+                args=args,
+                error=f"{type(exc).__name__}: {exc}",
+                duration_ms=duration(),
+            )
+            raise
+        else:
+            self._trace(
+                "tool",
+                tool=name,
+                args=args,
+                result=span.get("result"),
+                duration_ms=duration(),
+            )
 
     # -- path safety --------------------------------------------------------
     def _resolve(self, path: str | None) -> Path:
@@ -220,163 +339,195 @@ class Toolbox:
     # -- tools --------------------------------------------------------------
     def read_file(self, path: str) -> str:
         """Read a UTF-8 text file inside the workspace and return its contents."""
-        target = self._resolve(path)
-        rel = self._relative(target)
-        call_id = _new_call_id()
-        self._start(
-            call_id,
-            kind="read",
-            name="read_file",
-            title=f"Read {rel}",
-            target=target,
-            raw_input={"path": path},
-        )
-        try:
-            content = self._read_text(target)
-        except Exception as exc:
-            self._finish(
+        with self._tool_span("read_file", {"path": path}) as span:
+            target = self._resolve(path)
+            rel = self._relative(target)
+            call_id = _new_call_id()
+            self._start(
                 call_id,
-                status="failed",
-                text=f"Failed to read {rel}: {type(exc).__name__}: {exc}",
+                kind="read",
+                name="read_file",
+                title=f"Read {rel}",
+                target=target,
+                raw_input={"path": path},
             )
-            raise
-        preview = _truncate(content)
-        self._finish(call_id, status="completed", text=preview, raw_output=preview)
-        return content
+            try:
+                content = self._read_text(target)
+            except Exception as exc:
+                self._finish(
+                    call_id,
+                    status="failed",
+                    text=f"Failed to read {rel}: {type(exc).__name__}: {exc}",
+                )
+                raise
+            preview = _truncate(content)
+            self._finish(
+                call_id, status="completed", text=preview, raw_output=preview
+            )
+            span["result"] = content
+            return content
 
     def write_file(self, path: str, content: str) -> str:
         """Write text to a file inside the workspace (creates parent dirs)."""
-        target = self._resolve(path)
-        rel = self._relative(target)
-        call_id = _new_call_id()
-        self._start(
-            call_id,
-            kind="edit",
-            name="write_file",
-            title=f"Write {rel}",
-            target=target,
-            raw_input={"path": path, "content": content},
-        )
-        try:
-            self._require_permission(
-                ToolCallUpdate(
-                    tool_call_id=call_id,
-                    kind="edit",
-                    name="write_file",
-                    title=f"Write {rel}",
-                    locations=[ToolCallLocation(path=str(target))],
-                    raw_input={"path": path, "content": content},
-                )
+        # Never send the full file body over ACP: a path + size + preview is
+        # enough for the tool card, and keeps T3's session view small.
+        args_display = {
+            "path": path,
+            "bytes": len(content.encode("utf-8")),
+            "preview": content[:PREVIEW_CHARS],
+        }
+        with self._tool_span(
+            "write_file", {"path": path, "bytes": args_display["bytes"]}
+        ) as span:
+            target = self._resolve(path)
+            rel = self._relative(target)
+            call_id = _new_call_id()
+            self._start(
+                call_id,
+                kind="edit",
+                name="write_file",
+                title=f"Write {rel}",
+                target=target,
+                raw_input=args_display,
             )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            self._write_text(target, content)
-        except Exception as exc:
+            try:
+                self._require_permission(
+                    ToolCallUpdate(
+                        tool_call_id=call_id,
+                        kind="edit",
+                        name="write_file",
+                        title=f"Write {rel}",
+                        locations=[ToolCallLocation(path=str(target))],
+                        raw_input=args_display,
+                    )
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._write_text(target, content)
+            except Exception as exc:
+                self._finish(
+                    call_id,
+                    status="failed",
+                    text=f"Failed to write {rel}: {type(exc).__name__}: {exc}",
+                )
+                raise
+            result = f"Wrote {len(content)} chars to {rel}"
             self._finish(
                 call_id,
-                status="failed",
-                text=f"Failed to write {rel}: {type(exc).__name__}: {exc}",
+                status="completed",
+                text=result,
+                raw_output={
+                    "path": str(target),
+                    "bytes": args_display["bytes"],
+                    "chars": len(content),
+                },
             )
-            raise
-        self._finish(
-            call_id,
-            status="completed",
-            text=f"Wrote {len(content)} chars to {rel}",
-            raw_output={"path": str(target), "chars": len(content)},
-        )
-        return f"Wrote {len(content)} chars to {rel}"
+            span["result"] = {"path": str(target), "chars": len(content)}
+            return result
 
     def list_dir(self, path: str = ".") -> list[str]:
         """List a directory inside the workspace (directory names end with '/')."""
-        target = self._resolve(path)
-        rel = self._relative(target)
-        call_id = _new_call_id()
-        self._start(
-            call_id,
-            kind="read",
-            name="list_dir",
-            title=f"List {rel}",
-            target=target,
-            raw_input={"path": path},
-        )
-        try:
-            entries = sorted(
-                f"{entry.name}/" if entry.is_dir() else entry.name
-                for entry in target.iterdir()
+        with self._tool_span("list_dir", {"path": path}) as span:
+            target = self._resolve(path)
+            rel = self._relative(target)
+            call_id = _new_call_id()
+            self._start(
+                call_id,
+                kind="read",
+                name="list_dir",
+                title=f"List {rel}",
+                target=target,
+                raw_input={"path": path},
             )
-        except Exception as exc:
+            try:
+                entries = sorted(
+                    f"{entry.name}/" if entry.is_dir() else entry.name
+                    for entry in target.iterdir()
+                )
+            except Exception as exc:
+                self._finish(
+                    call_id,
+                    status="failed",
+                    text=f"Failed to list {rel}: {type(exc).__name__}: {exc}",
+                )
+                raise
             self._finish(
                 call_id,
-                status="failed",
-                text=f"Failed to list {rel}: {type(exc).__name__}: {exc}",
+                status="completed",
+                text=_truncate("\n".join(entries) or "(empty directory)"),
+                raw_output=entries[:200],
             )
-            raise
-        self._finish(
-            call_id,
-            status="completed",
-            text="\n".join(entries) if entries else "(empty directory)",
-            raw_output=entries,
-        )
-        return entries
+            span["result"] = entries
+            return entries
 
     def run_command(
         self, command: str, cwd: str | None = None, timeout: int = 120
     ) -> dict[str, Any]:
         """Run a non-interactive shell command in the workspace; returns exit_code/stdout/stderr."""
-        target = self._resolve(cwd or ".")
-        rel = self._relative(target)
-        call_id = _new_call_id()
-        title = command if len(command) <= 80 else command[:77] + "..."
-        self._start(
-            call_id,
-            kind="execute",
-            name="run_command",
-            title=f"Run {title}",
-            target=target,
-            raw_input={"command": command, "cwd": rel},
-        )
-        try:
-            self._require_permission(
-                ToolCallUpdate(
-                    tool_call_id=call_id,
-                    kind="execute",
-                    name="run_command",
-                    title=f"Run {title}",
-                    locations=[ToolCallLocation(path=str(target))],
-                    raw_input={"command": command, "cwd": rel},
-                )
+        with self._tool_span(
+            "run_command", {"command": command, "cwd": cwd, "timeout": timeout}
+        ) as span:
+            target = self._resolve(cwd or ".")
+            rel = self._relative(target)
+            call_id = _new_call_id()
+            title = command if len(command) <= 80 else command[:77] + "..."
+            raw_input = {"command": command, "cwd": rel, "shell": self._shell.label}
+            self._start(
+                call_id,
+                kind="execute",
+                name="run_command",
+                title=f"Run {title}",
+                target=target,
+                raw_input=raw_input,
             )
-            completed = self._run_process(command, target, timeout)
-        except Exception as exc:
+            try:
+                self._require_permission(
+                    ToolCallUpdate(
+                        tool_call_id=call_id,
+                        kind="execute",
+                        name="run_command",
+                        title=f"Run {title}",
+                        locations=[ToolCallLocation(path=str(target))],
+                        raw_input=raw_input,
+                    )
+                )
+                completed = self._run_process(command, target, timeout)
+            except Exception as exc:
+                self._finish(
+                    call_id,
+                    status="failed",
+                    text=f"Command failed: {type(exc).__name__}: {exc}",
+                )
+                raise
+
+            full_stdout = completed.stdout or ""
+            full_stderr = completed.stderr or ""
+            stdout = _truncate(full_stdout, COMMAND_OUTPUT_PREVIEW)
+            stderr = _truncate(full_stderr, COMMAND_OUTPUT_PREVIEW)
+            status = "completed" if completed.returncode == 0 else "failed"
+            body = f"exit code {completed.returncode}"
+            if stdout:
+                body += f"\nstdout:\n{stdout}"
+            if stderr:
+                body += f"\nstderr:\n{stderr}"
             self._finish(
                 call_id,
-                status="failed",
-                text=f"Command failed: {type(exc).__name__}: {exc}",
+                status=status,
+                text=body,
+                raw_output={
+                    "exit_code": completed.returncode,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                },
             )
-            raise
-
-        stdout = _truncate(completed.stdout or "")
-        stderr = _truncate(completed.stderr or "")
-        status = "completed" if completed.returncode == 0 else "failed"
-        body = f"exit code {completed.returncode}"
-        if stdout:
-            body += f"\nstdout:\n{stdout}"
-        if stderr:
-            body += f"\nstderr:\n{stderr}"
-        self._finish(
-            call_id,
-            status=status,
-            text=body,
-            raw_output={
+            # The model still gets the full (already capped by the tool text
+            # limit) output; only the ACP display is truncated.
+            result = {
                 "exit_code": completed.returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-            },
-        )
-        return {
-            "exit_code": completed.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-        }
+                "stdout": full_stdout,
+                "stderr": full_stderr,
+            }
+            span["result"] = result
+            return result
 
     def _run_process(
         self, command: str, target: Path, timeout: float
@@ -395,10 +546,11 @@ class Toolbox:
             kwargs["start_new_session"] = True
         out_file = tempfile.TemporaryFile()
         err_file = tempfile.TemporaryFile()
+        argv = [*self._shell.argv, command]
         try:
             proc = subprocess.Popen(
-                command,
-                shell=True,
+                argv,
+                shell=False,
                 cwd=str(target),
                 stdin=subprocess.DEVNULL,
                 stdout=out_file,
